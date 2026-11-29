@@ -1,3 +1,4 @@
+; Copy the release build to ..\release\ before compiling this script.
 [Setup]
 AppId=CleanScroll-0.26
 AppName=Clean Scroll 0.26

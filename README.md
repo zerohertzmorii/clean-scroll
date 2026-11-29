@@ -17,7 +17,8 @@ Settings are stored per user under `HKCU\Software\CleanScroll`.
 
 Requires Rust stable for `x86_64-pc-windows-gnu` and a MinGW-w64 toolchain
 (`gcc`, `dlltool`, `windres`). If `windres` is not in `PATH`, point the
-`WINDRES` environment variable at it.
+`WINDRES` environment variable at it. The build is set up for the GNU
+toolchain; an MSVC build is untested.
 
 ```
 cargo build --release
