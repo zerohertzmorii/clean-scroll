@@ -13,6 +13,13 @@ Two profiles:
 
 Settings are stored per user under `HKCU\Software\CleanScroll`.
 
+## Download
+
+Prebuilt packages are on the
+[releases page](https://github.com/zerohertzmorii/clean-scroll/releases).
+The executable is not code signed, so Windows SmartScreen may warn on the first
+launch.
+
 ## Build
 
 Requires Rust stable for `x86_64-pc-windows-gnu` and a MinGW-w64 toolchain
