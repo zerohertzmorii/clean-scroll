@@ -1,0 +1,7 @@
+/target
+/release
+/portable-staging
+/.cargo
+*.exe
+*.o
+*.zip
