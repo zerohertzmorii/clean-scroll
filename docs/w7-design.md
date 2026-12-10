@@ -52,3 +52,10 @@ effective UI scale on unusually small desktops (72 DPI floor). Test mixed-DPI,
 high contrast, keyboard focus, tray icon background and native layout at actual
 client scales; synthetic geometry and hosted smoke checks are not equivalent.
 The hook, preferences, budget, scheduler and installer scripts are unchanged.
+
+W7 CI compares against the exact W6 commit, verifies reproducible ICO assets,
+reuses an already-identical reference curve harness, and attempts a diagnostic
+PrintWindow capture of each version's own settings HWND during the idle test.
+Only the spawned process is eligible; no full desktop capture. An unavailable
+capture is recorded as such and is not evidence of visual acceptance. Screenshots
+must be inspected; native Windows 10/11, accessibility and mixed DPI remain gates.

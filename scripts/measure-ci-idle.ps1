@@ -63,6 +63,24 @@ namespace CleanScroll {
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out owner) == 0 || owner != processId)
                 throw new InvalidOperationException("Window does not belong to the spawned process.");
         }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct Rect { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr window, out Rect rect);
+        [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr window, IntPtr hdc, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+        public static Rect Bounds(IntPtr window, uint processId) {
+            Own(window, processId);
+            Rect r;
+            if (!IsWindowVisible(window) || !GetWindowRect(window, out r)) throw new InvalidOperationException("Window is not visible.");
+            return r;
+        }
+        public static bool Render(IntPtr window, uint processId, IntPtr hdc) {
+            Own(window, processId);
+            return PrintWindow(window, hdc, 2);
+        }
         public static string ToggleText(IntPtr settings, uint processId) {
             Own(settings, processId);
             IntPtr button = GetDlgItem(settings, 100);
@@ -119,6 +137,33 @@ function Wait-State([Diagnostics.Process]$App, [bool]$Enabled) {
         Start-Sleep -Milliseconds 50
     } while ($watch.Elapsed.TotalSeconds -lt 10)
     throw "Smoothing UI did not reach the expected state: $wanted"
+}
+function Save-OwnedWindow([Diagnostics.Process]$App, [IntPtr]$Window, [string]$Path) {
+    # Diagnostic only: a hosted desktop may not support PrintWindow.
+    # No whole-desktop capture, no window outside this spawned process.
+    Add-Type -AssemblyName System.Drawing
+    $bounds = [CleanScroll.IdleWindows]::Bounds($Window,[uint32]$App.Id)
+    $width = $bounds.Right - $bounds.Left
+    $height = $bounds.Bottom - $bounds.Top
+    if ($width -lt 100 -or $height -lt 100 -or $width -gt 4096 -or $height -gt 4096) { throw "Invalid screenshot dimensions: ${width}x${height}" }
+    $bitmap = [Drawing.Bitmap]::new($width,$height)
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $graphics.Clear([Drawing.Color]::FromArgb(219,17,212))
+        $dc = $graphics.GetHdc()
+        try {
+            if (![CleanScroll.IdleWindows]::Render($Window,[uint32]$App.Id,$dc)) { throw 'PrintWindow failed.' }
+        } finally { $graphics.ReleaseHdc($dc) }
+        $colors = [Collections.Generic.HashSet[int]]::new()
+        for ($y=0; $y -lt $height; $y+=8) {
+            for ($x=0; $x -lt $width; $x+=8) {
+                [void]$colors.Add($bitmap.GetPixel($x,$y).ToArgb())
+            }
+        }
+        if ($colors.Count -lt 5) { throw 'Rendered image is uniform or incomplete.' }
+        $bitmap.Save($Path,[Drawing.Imaging.ImageFormat]::Png)
+        Write-Host "Window diagnostic saved: $Path (${width}x${height})"
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
 function Assert-NoSettings {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\CleanScroll', $false)
@@ -205,6 +250,15 @@ try {
                 $tray = Wait-OwnedWindow $app 'CleanScrollTrayWindow01'
                 $before = Wait-State $app $enabled
                 $entry.before = $before.Text
+                if ($visible -and $index -le 2) {
+                    try {
+                        Save-OwnedWindow $app $before.Handle (Join-Path $root "$label-window.png")
+                        $entry['window_capture'] = 'saved; requires human visual inspection'
+                    } catch {
+                        $entry['window_capture'] = "unavailable: $($_.Exception.Message)"
+                        Write-Warning $entry['window_capture']
+                    }
+                }
                 if (-not $visible) {
                     [CleanScroll.IdleWindows]::Post($before.Handle, [uint32]$app.Id, 0x0010)
                     [void](Wait-OwnedWindow $app 'CleanScrollSettings01' $false)

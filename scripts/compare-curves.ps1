@@ -14,8 +14,12 @@ $out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($
 $referenceScripts = Join-Path $reference 'scripts'
 [void][IO.Directory]::CreateDirectory($referenceScripts)
 $referenceHarness = Join-Path $referenceScripts 'curve-workload.rs'
-if (Test-Path -LiteralPath $referenceHarness) { throw 'Reference harness path already exists.' }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'curve-workload.rs') -Destination $referenceHarness
+$candidateHarness = Join-Path $PSScriptRoot 'curve-workload.rs'
+if (Test-Path -LiteralPath $referenceHarness) {
+    if ((Get-FileHash -LiteralPath $referenceHarness).Hash -ne (Get-FileHash -LiteralPath $candidateHarness).Hash) {
+        throw 'Reference already contains a different curve harness.'
+    }
+} else { Copy-Item -LiteralPath $candidateHarness -Destination $referenceHarness }
 foreach ($revision in @('reference', 'candidate')) {
     $root = if ($revision -eq 'reference') { $reference } else { $candidateRoot }
     $binary = Join-Path ([IO.Path]::GetTempPath()) ("CleanScroll-$revision-curves-" + [Guid]::NewGuid().ToString('N') + '.exe')
