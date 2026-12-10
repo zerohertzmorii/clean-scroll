@@ -3,11 +3,12 @@ use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use crate::app_events::Event;
-use crate::{wide, AUTOSTART, FINE, PROFILE_CLASSIC, PROFILE_FLUID, QUIT, TOGGLE};
+use crate::{wide, small_icon_size, SmallIcon, AUTOSTART, FINE, PROFILE_CLASSIC, PROFILE_FLUID, QUIT, TOGGLE};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -33,11 +34,16 @@ impl Area {
         RECT{left:px(self.0,d),top:px(self.1,d),right:px(self.0+self.2,d),bottom:px(self.1+self.3,d)}
     }
 }
-const LAYOUT: [(u32,Area);8] = [
+const LABEL_SPEED:u32=212;
+const LABEL_SMOOTH:u32=213;
+// Native, non-tabbable labels must immediately precede their trackbars in Z order.
+const LAYOUT: [(u32,Area);10] = [
     (TOGGLE,Area(246,86,146,36)),
     (PROFILE_CLASSIC,Area(24,164,188,34)),
     (PROFILE_FLUID,Area(220,164,188,34)),
+    (LABEL_SPEED,Area(24,209,220,22)),
     (SLIDER_SPEED,Area(24,232,384,30)),
+    (LABEL_SMOOTH,Area(24,269,220,22)),
     (SLIDER_SMOOTH,Area(24,292,384,30)),
     (FINE,Area(24,354,384,39)),
     (AUTOSTART,Area(24,398,384,39)),
@@ -105,10 +111,14 @@ impl Auto{
         Self::Repair=>"Repair old autostart",Self::Unavailable=>"Autostart unavailable"
     }}
 }
+// Monitor, work area and actual DPI, not the fitted layout DPI.
+type LayoutKey=(isize,i32,i32,i32,i32,u32);
 // Strong references protect state and selected drawing objects through reentry.
 struct View{
     owner:HWND,speed:Cell<u32>,smoothing:Cell<u32>,fluid:Cell<bool>,active:Cell<bool>,
     fine:Cell<bool>,auto:Cell<Auto>,dpi:Cell<u32>,palette:Cell<Palette>,fonts:RefCell<Rc<Fonts>>,
+    layout_key:Cell<Option<LayoutKey>>,layout_busy:Cell<bool>,layout_ready:Cell<bool>,moving:Cell<bool>,
+    caption_icon:RefCell<SmallIcon>,caption_size:Cell<(i32,i32)>,
 }
 impl View{
     fn fonts(&self)->Rc<Fonts>{self.fonts.borrow().clone()}
@@ -142,15 +152,21 @@ unsafe fn create_control(hwnd:HWND,view:&View,id:u32,a:Area)->bool{
         FINE=>("BUTTON","Fine wheel steps: on",BS_OWNERDRAW as u32),
         AUTOSTART=>("BUTTON","Start at sign-in: off",BS_OWNERDRAW as u32),
         QUIT=>("BUTTON","Exit",BS_OWNERDRAW as u32),
-        SLIDER_SPEED=>("msctls_trackbar32","Speed",TBS_NOTICKS as u32),
-        SLIDER_SMOOTH=>("msctls_trackbar32","Smoothing",TBS_NOTICKS as u32),
+        LABEL_SPEED=>("STATIC","Speed",SS_CENTERIMAGE|SS_NOPREFIX),
+        LABEL_SMOOTH=>("STATIC","Smoothing",SS_CENTERIMAGE|SS_NOPREFIX),
+        SLIDER_SPEED=>("msctls_trackbar32","",TBS_NOTICKS as u32),
+        SLIDER_SMOOTH=>("msctls_trackbar32","",TBS_NOTICKS as u32),
         _=>return false,
     };
     let r=a.rect(view.dpi.get());
+    let is_label=matches!(id,LABEL_SPEED|LABEL_SMOOTH);
     let control=CreateWindowExW(0,wide(class).as_ptr(),wide(name).as_ptr(),
-        WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,r.left,r.top,r.right-r.left,r.bottom-r.top,
+        WS_CHILD|WS_VISIBLE|style|(if is_label{0}else{WS_TABSTOP}),r.left,r.top,r.right-r.left,r.bottom-r.top,
         hwnd,id as usize as _,GetModuleHandleW(null()),null());
     if control.is_null(){return false;}
+    // Explicit order instead of relying on the insertion behavior of CreateWindowExW.
+    if SetWindowPos(control,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)==0{return false;}
+    if is_label{SendMessageW(control,WM_SETFONT,view.fonts().strong as usize,1);}
     if matches!(id,SLIDER_SPEED|SLIDER_SMOOTH){
         let (min,max,value)=if id==SLIDER_SPEED{(50,200,100)}else{(40,400,160)};
         SendMessageW(control,TBM_SETRANGEMIN,0,min);
@@ -159,33 +175,65 @@ unsafe fn create_control(hwnd:HWND,view:&View,id:u32,a:Area)->bool{
     }
     true
 }
-unsafe fn relayout(hwnd:HWND,view:&View,suggested:Option<RECT>,actual:u32){
+struct LayoutGuard<'a>(&'a Cell<bool>);
+impl Drop for LayoutGuard<'_>{fn drop(&mut self){self.0.set(false);}}
+unsafe fn update_caption_icon(hwnd:HWND,view:&View,actual:u32){
+    let size=small_icon_size(actual);
+    if view.caption_size.get()==size{return;}
+    let next=SmallIcon::load(1,size);
+    if next.handle.is_null(){return;}
+    let handle=next.handle;
+    let old=view.caption_icon.replace(next);
+    view.caption_size.set(size);
+    SendMessageW(hwnd,WM_SETICON,ICON_SMALL as usize,handle as isize);
+    // The old icon remains alive until the synchronous replacement completes.
+    drop(old);
+}
+unsafe fn relayout(hwnd:HWND,view:&View,suggested:Option<RECT>,actual:u32,force:bool){
+    if !view.layout_ready.get()||view.layout_busy.replace(true){return;}
+    let _guard=LayoutGuard(&view.layout_busy);
+    if IsIconic(hwnd)!=0{return;}
     let actual=actual.max(96);
     let monitor=match suggested.as_ref(){Some(r)=>MonitorFromRect(r,MONITOR_DEFAULTTONEAREST),
         None=>MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST)};
     let mut mi:MONITORINFO=std::mem::zeroed();
     mi.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
     let work=(GetMonitorInfoW(monitor,&mut mi)!=0).then_some(mi.rcWork);
+    let key=work.map(|r|(monitor as isize,r.left,r.top,r.right,r.bottom,actual));
+    if !force&&key==view.layout_key.get(){return;}
+    view.layout_key.set(key);
     let mut frame=RECT::default();
     if AdjustWindowRectExForDpi(&mut frame,STYLE,0,EX_STYLE,actual)==0{AdjustWindowRectEx(&mut frame,STYLE,0,EX_STYLE);}
     let fw=frame.right-frame.left;let fh=frame.bottom-frame.top;
     let d=work.map_or(actual,|r|fitted_dpi(actual,r.right-r.left-fw,r.bottom-r.top-fh));
+    // Native static controls retain their assigned HFONT. Keep the previous
+    // resources alive until all labels have switched to the new font.
+    let old_fonts=view.fonts();
+    let changed=view.dpi.get()!=d;
     view.set_dpi(d);
+    let new_fonts=view.fonts();
     let w=px(WIDTH,d)+fw;let h=px(HEIGHT,d)+fh;
     let mut old=RECT::default();GetWindowRect(hwnd,&mut old);
     let origin=suggested.unwrap_or(old);
-    let (x,y)=work.map_or((origin.left,origin.top),|r|(
+    // During a native move loop honor the suggested DPI position. Fit and
+    // clamp against the final work area when the move finishes.
+    let (x,y)=if view.moving.get(){(origin.left,origin.top)}else{work.map_or((origin.left,origin.top),|r|(
         origin.left.clamp(r.left,(r.right-w).max(r.left)),
-        origin.top.clamp(r.top,(r.bottom-h).max(r.top))));
-    SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+        origin.top.clamp(r.top,(r.bottom-h).max(r.top))))};
+    if x!=old.left||y!=old.top||w!=old.right-old.left||h!=old.bottom-old.top{
+        if SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE)==0{view.layout_key.set(None);}
+    }
     for (id,a) in LAYOUT{
         let child=GetDlgItem(hwnd,id as i32);
         if !child.is_null(){let r=a.rect(d);
+            if changed&&matches!(id,LABEL_SPEED|LABEL_SMOOTH){SendMessageW(child,WM_SETFONT,new_fonts.strong as usize,1);}
             SetWindowPos(child,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
             InvalidateRect(child,null(),0);
         }
     }
+    update_caption_icon(hwnd,view,actual);
     InvalidateRect(hwnd,null(),0);
+    drop(old_fonts);
 }
 unsafe fn fill(h:HDC,r:RECT,c:u32){SetDCBrushColor(h,c);FillRect(h,&r,GetStockObject(DC_BRUSH) as _);}
 unsafe fn shape(h:HDC,r:RECT,rad:i32,bg:u32,edge:u32){
@@ -223,9 +271,7 @@ unsafe fn scene(hwnd:HWND,h:HDC,v:&View){
     label(h,a(32,106,206,17),if active{"Enabled locally"}else{"Standard wheel input"},f.small,p.muted,DT_LEFT);
     label(h,a(24,139,220,22),"Scroll profile",f.strong,p.text,DT_LEFT);
     if active{label(h,a(223,139,185,22),"Turn off to switch",f.small,p.muted,DT_RIGHT);}
-    label(h,a(24,209,220,22),"Speed",f.strong,p.text,DT_LEFT);
     label(h,SPEED_VALUE.rect(d),&format!("{}%",v.speed.get()),f.strong,if p.hc{p.text}else{p.accent},DT_RIGHT);
-    label(h,a(24,269,220,22),"Smoothing",f.strong,p.text,DT_LEFT);
     label(h,SMOOTH_VALUE.rect(d),&format!("{} ms",v.smoothing.get()),f.strong,if p.hc{p.text}else{p.accent},DT_RIGHT);
     label(h,TAIL.rect(d),&format!("{} tail: up to {} ms",if v.fluid.get(){"Fluid"}else{"Classic"},tail_duration(v.fluid.get(),v.smoothing.get())),f.small,p.muted,DT_LEFT);
     fill(h,a(24,348,384,1),p.border);fill(h,a(24,442,384,1),p.border);
@@ -285,7 +331,7 @@ unsafe fn draw_button(item:&DRAWITEMSTRUCT,v:&View){
             if id==FINE{"Fine wheel steps"}else{"Start at sign-in"},f.strong,fg,DT_LEFT);
         label(h,RECT{left,top:r.top+px(20,d),right:end,bottom:r.bottom},
             if id==FINE{"Pass small steps through unchanged"}else if auto==Auto::Repair{"Old installation is missing"}
-            else if auto==Auto::Unavailable{"Existing entry is protected"}else{"Launch with Windows"},f.small,muted,DT_LEFT);
+            else if auto==Auto::Unavailable{"Check the autostart entry"}else{"Launch with Windows"},f.small,muted,DT_LEFT);
         let s=RECT{left:r.right-px(101,d),top:r.top+px(7,d),right:r.right-px(3,d),bottom:r.bottom-px(7,d)};
         shape(h,s,px(10,d),if on{p.selected}else{p.raised},if on{p.accent}else{p.border});
         label(h,s,state,f.strong,if disabled{p.disabled}else if on&&p.hc{p.on_accent}else if on{p.accent}else{p.text},DT_CENTER);
@@ -317,6 +363,12 @@ unsafe fn refresh_frame(hwnd:HWND,v:&View){
     for (id,_) in LAYOUT{let c=GetDlgItem(hwnd,id as i32);if !c.is_null(){InvalidateRect(c,null(),0);}}
 }
 
+// Some native automation proxies set TBM_SETPOS and notify the parent with
+// SB_THUMBPOSITION and lParam=0. Only re-read our own controls; do not trust
+// the position packed in wParam or use an unrecognized HWND.
+fn slider_source_matches(code:usize,source:usize,control:usize)->bool{
+    control!=0&&(source==control||(source==0&&code==SB_THUMBPOSITION as usize))
+}
 unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
     if pointer_message(msg)&&InSendMessageEx(null())!=0{return 0;}
     if msg==WM_NCCREATE{
@@ -334,6 +386,16 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
         }
         WM_PAINT=>{if let Some(v)=view.as_ref(){paint(hwnd,v);return 0;}}
         WM_ERASEBKGND=>return 1,
+        WM_CTLCOLORSTATIC if lp!=0=>{
+            if let Some(v)=view.as_ref(){
+                let c=lp as HWND;
+                if [LABEL_SPEED,LABEL_SMOOTH].iter().any(|id|c==GetDlgItem(hwnd,*id as i32)){
+                    let h=wp as HDC;let p=v.palette.get();
+                    SetTextColor(h,p.text);SetBkColor(h,p.bg);SetDCBrushColor(h,p.bg);
+                    return GetStockObject(DC_BRUSH) as isize;
+                }
+            }
+        }
         WM_DRAWITEM if lp!=0=>{
             if let Some(v)=view.as_ref(){
                 let item=&*(lp as *const DRAWITEMSTRUCT);
@@ -350,11 +412,14 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
                 }
             }
         }
-        WM_HSCROLL if lp!=0=>{
-            let Some(v)=view.as_ref()else{return 0;};let control=lp as HWND;
+        WM_HSCROLL=>{
+            let Some(v)=view.as_ref()else{return 0;};
             for id in [SLIDER_SPEED,SLIDER_SMOOTH]{
-                if control==GetDlgItem(hwnd,id as i32){
-                    let value=SendMessageW(control,TBM_GETPOS,0,0) as u32;
+                let control=GetDlgItem(hwnd,id as i32);
+                if slider_source_matches(wp&0xffff,lp as usize,control as usize){
+                    let raw=SendMessageW(control,TBM_GETPOS,0,0);
+                    let value=(if id==SLIDER_SPEED{raw.clamp(50,200)}else{raw.clamp(40,400)}) as u32;
+                    if raw!=value as isize{SendMessageW(control,TBM_SETPOS,1,value as isize);}
                     let field=if id==SLIDER_SPEED{&v.speed}else{&v.smoothing};
                     if value!=field.get(){
                         if crate::queue_event(v.owner,Event::Value(id,value)){
@@ -362,7 +427,8 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
                             if id==SLIDER_SMOOTH{invalidate(hwnd,v,TAIL);}
                         }else{SendMessageW(control,TBM_SETPOS,1,field.get() as isize);}
                     }
-                    InvalidateRect(control,null(),0);break;
+                    InvalidateRect(control,null(),0);
+                    if lp!=0{break;}
                 }
             }return 0;
         }
@@ -398,10 +464,20 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
             InvalidateRect(hwnd,null(),0);return 0;
         }
         WM_DPICHANGED if lp!=0=>{
-            if let Some(v)=view.as_ref(){relayout(hwnd,v,Some(*(lp as *const RECT)),(wp&0xffff) as u32);return 0;}
+            if let Some(v)=view.as_ref(){relayout(hwnd,v,Some(*(lp as *const RECT)),(wp&0xffff) as u32,true);return 0;}
         }
-        WM_SYSCOLORCHANGE|WM_THEMECHANGED|WM_SETTINGCHANGE=>{if let Some(v)=view.as_ref(){refresh_frame(hwnd,v);}}
-        WM_DISPLAYCHANGE=>{if let Some(v)=view.as_ref(){relayout(hwnd,v,None,GetDpiForWindow(hwnd));}}
+        WM_SYSCOLORCHANGE|WM_THEMECHANGED=>{if let Some(v)=view.as_ref(){refresh_frame(hwnd,v);}}
+        WM_SETTINGCHANGE=>{if let Some(v)=view.as_ref(){refresh_frame(hwnd,v);relayout(hwnd,v,None,GetDpiForWindow(hwnd),false);}}
+        WM_DISPLAYCHANGE=>{if let Some(v)=view.as_ref(){relayout(hwnd,v,None,GetDpiForWindow(hwnd),false);}}
+        WM_ENTERSIZEMOVE=>{if let Some(v)=view.as_ref(){v.moving.set(true);}}
+        WM_EXITSIZEMOVE=>{if let Some(v)=view.as_ref(){v.moving.set(false);relayout(hwnd,v,None,GetDpiForWindow(hwnd),true);}}
+        WM_WINDOWPOSCHANGED=>{
+            let result=DefWindowProcW(hwnd,msg,wp,lp);
+            if let Some(v)=view.as_ref(){
+                if !v.moving.get()&&IsWindow(hwnd)!=0{relayout(hwnd,v,None,GetDpiForWindow(hwnd),false);}
+            }
+            return result;
+        }
         WM_SIZE if wp==SIZE_MINIMIZED as usize=>{DestroyWindow(hwnd);return 0;}
         WM_CLOSE=>{DestroyWindow(hwnd);return 0;}
         WM_NCDESTROY=>remove_view(hwnd),
@@ -423,7 +499,9 @@ pub unsafe fn open(owner:HWND)->Result<HWND,&'static str>{
     if RegisterClassW(&class)==0&&GetLastError()!=1410{return Err("Could not register the settings window class.");}
     let v=Rc::new(View{owner,speed:Cell::new(100),smoothing:Cell::new(160),fluid:Cell::new(false),
         active:Cell::new(false),fine:Cell::new(true),auto:Cell::new(Auto::Off),dpi:Cell::new(96),
-        palette:Cell::new(Palette::system()),fonts:RefCell::new(Rc::new(Fonts::new(96)))});
+        palette:Cell::new(Palette::system()),fonts:RefCell::new(Rc::new(Fonts::new(96))),
+        layout_key:Cell::new(None),layout_busy:Cell::new(false),layout_ready:Cell::new(false),moving:Cell::new(false),
+        caption_icon:RefCell::new(SmallIcon::default()),caption_size:Cell::new((0,0))});
     PENDING_VIEW.with(|s|*s.borrow_mut()=Some(v.clone()));
     let hwnd=CreateWindowExW(EX_STYLE,class_name.as_ptr(),wide("Clean Scroll 0.26").as_ptr(),STYLE,
         CW_USEDEFAULT,CW_USEDEFAULT,WIDTH+20,HEIGHT+42,owner,null_mut(),instance,null());
@@ -433,7 +511,8 @@ pub unsafe fn open(owner:HWND)->Result<HWND,&'static str>{
         drop(old);return Err("Could not open the settings window.");
     }
     if settings_window()!=hwnd{return Err("The settings window closed during creation.");}
-    relayout(hwnd,&v,None,GetDpiForWindow(hwnd));refresh_frame(hwnd,&v);
+    v.layout_ready.set(true);
+    relayout(hwnd,&v,None,GetDpiForWindow(hwnd),true);refresh_frame(hwnd,&v);
     ShowWindow(hwnd,SW_SHOWNORMAL);SetForegroundWindow(hwnd);SetFocus(GetDlgItem(hwnd,TOGGLE as i32));
     Ok(hwnd)
 }
@@ -464,6 +543,19 @@ mod tests{
     #[test]fn pointer_message_classification(){
         assert!(pointer_message(WM_NCCREATE));assert!(pointer_message(WM_NOTIFY));assert!(pointer_message(WM_DRAWITEM));
         assert!(pointer_message(WM_DPICHANGED));assert!(!pointer_message(WM_TIMER));
+    }
+    #[test]fn slider_notification_sources(){
+        let proxy=SB_THUMBPOSITION as usize;
+        assert!(slider_source_matches(proxy,0,123));
+        assert!(slider_source_matches(0,123,123));
+        assert!(!slider_source_matches(0,0,123));
+        assert!(!slider_source_matches(proxy,321,123));
+        assert!(!slider_source_matches(proxy,0,0));
+    }
+    #[test]fn labels_immediately_precede_sliders(){
+        for (label,slider) in [(LABEL_SPEED,SLIDER_SPEED),(LABEL_SMOOTH,SLIDER_SMOOTH)]{
+            assert!(LAYOUT.windows(2).any(|w|w[0].0==label&&w[1].0==slider));
+        }
     }
     #[test]fn text_contrast(){
         fn lum(c:u32)->f64{let channel=|shift:u32|{let n=f64::from((c>>shift)&255)/255.0;

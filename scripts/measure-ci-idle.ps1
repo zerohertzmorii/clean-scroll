@@ -63,24 +63,6 @@ namespace CleanScroll {
             if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out owner) == 0 || owner != processId)
                 throw new InvalidOperationException("Window does not belong to the spawned process.");
         }
-        [StructLayout(LayoutKind.Sequential)]
-        public struct Rect { public int Left, Top, Right, Bottom; }
-        [DllImport("user32.dll")]
-        private static extern bool GetWindowRect(IntPtr window, out Rect rect);
-        [DllImport("user32.dll")]
-        private static extern bool PrintWindow(IntPtr window, IntPtr hdc, uint flags);
-        [DllImport("user32.dll")]
-        private static extern bool IsWindowVisible(IntPtr window);
-        public static Rect Bounds(IntPtr window, uint processId) {
-            Own(window, processId);
-            Rect r;
-            if (!IsWindowVisible(window) || !GetWindowRect(window, out r)) throw new InvalidOperationException("Window is not visible.");
-            return r;
-        }
-        public static bool Render(IntPtr window, uint processId, IntPtr hdc) {
-            Own(window, processId);
-            return PrintWindow(window, hdc, 2);
-        }
         public static string ToggleText(IntPtr settings, uint processId) {
             Own(settings, processId);
             IntPtr button = GetDlgItem(settings, 100);
@@ -139,31 +121,33 @@ function Wait-State([Diagnostics.Process]$App, [bool]$Enabled) {
     throw "Smoothing UI did not reach the expected state: $wanted"
 }
 function Save-OwnedWindow([Diagnostics.Process]$App, [IntPtr]$Window, [string]$Path) {
-    # Diagnostic only: a hosted desktop may not support PrintWindow.
-    # No whole-desktop capture, no window outside this spawned process.
-    Add-Type -AssemblyName System.Drawing
-    $bounds = [CleanScroll.IdleWindows]::Bounds($Window,[uint32]$App.Id)
-    $width = $bounds.Right - $bounds.Left
-    $height = $bounds.Bottom - $bounds.Top
-    if ($width -lt 100 -or $height -lt 100 -or $width -gt 4096 -or $height -gt 4096) { throw "Invalid screenshot dimensions: ${width}x${height}" }
-    $bitmap = [Drawing.Bitmap]::new($width,$height)
-    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    # PrintWindow may block indefinitely. Only the spawned helper is killed.
+    if ($App.HasExited) { throw 'The target process has exited.' }
+    $helper = Join-Path $PSScriptRoot 'capture-owned-window.ps1'
+    $shell = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
+    $pending = "$Path.pending.png"
+    if ((Test-Path -LiteralPath $Path) -or (Test-Path -LiteralPath $pending)) { throw 'Refusing to overwrite an existing diagnostic.' }
+    $capture = $null
     try {
-        $graphics.Clear([Drawing.Color]::FromArgb(219,17,212))
-        $dc = $graphics.GetHdc()
-        try {
-            if (![CleanScroll.IdleWindows]::Render($Window,[uint32]$App.Id,$dc)) { throw 'PrintWindow failed.' }
-        } finally { $graphics.ReleaseHdc($dc) }
-        $colors = [Collections.Generic.HashSet[int]]::new()
-        for ($y=0; $y -lt $height; $y+=8) {
-            for ($x=0; $x -lt $width; $x+=8) {
-                [void]$colors.Add($bitmap.GetPixel($x,$y).ToArgb())
-            }
+        $arguments = @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $helper),
+            '-TargetProcessId',$App.Id,'-StartTicks',$App.StartTime.ToUniversalTime().Ticks,
+            '-WindowHandle',$Window.ToInt64(),'-OutputPath',('"{0}"' -f $pending))
+        $capture = Start-Process -FilePath $shell -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        if (-not $capture.WaitForExit(15000)) {
+            $capture.Kill()
+            if (-not $capture.WaitForExit(2000)) { throw 'Capture helper did not terminate after timeout.' }
+            throw 'PrintWindow diagnostic exceeded the 15 second deadline.'
         }
-        if ($colors.Count -lt 5) { throw 'Rendered image is uniform or incomplete.' }
-        $bitmap.Save($Path,[Drawing.Imaging.ImageFormat]::Png)
-        Write-Host "Window diagnostic saved: $Path (${width}x${height})"
-    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+        if ($capture.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $pending -PathType Leaf)) { throw 'Capture helper failed.' }
+        Move-Item -LiteralPath $pending -Destination $Path
+        Write-Host "Window diagnostic saved: $Path"
+    } finally {
+        if ($null -ne $capture) {
+            try { if (-not $capture.HasExited) { $capture.Kill(); [void]$capture.WaitForExit(2000) } }
+            finally { $capture.Dispose() }
+        }
+        if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending -Force }
+    }
 }
 function Assert-NoSettings {
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\CleanScroll', $false)
@@ -214,7 +198,7 @@ foreach ($role in @('reference', 'candidate')) {
 $runs = [Collections.Generic.List[object]]::new()
 $summary = [ordered]@{
     status = 'running'; reference = $artifacts.reference; candidate = $artifacts.candidate
-    comparison = 'W6 versus W7, same hosted runner; ABBA within each idle scenario'
+    comparison = 'W6 versus candidate, same hosted runner; ABBA within each idle scenario'
     scope = 'Short Windows Server idle observations; no physical input, active-scroll benchmark, hook-health proof, or Windows 10/11 acceptance.'
     duration_seconds = 12; warmup_seconds = 2; interval_milliseconds = 1000
     runs = $runs; failure = $null
@@ -316,4 +300,4 @@ try {
 catch { $failure = $_; $summary.status = 'failed'; $summary.failure = $_.Exception.Message }
 finally { Write-NewJson (Join-Path $root 'ci-idle-summary.json') $summary }
 if ($null -ne $failure) { throw $failure }
-Write-Output 'CI idle observations complete: 12 runs, three scenarios, W6/reference and W7/candidate in ABBA order.'
+Write-Output 'CI idle observations complete: 12 runs, three scenarios, W6/reference and candidate in ABBA order.'
