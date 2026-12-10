@@ -37,7 +37,15 @@ cargo build --release
   Closing the settings window does not exit the application.
 - Turn smoothing off before switching between Classic and Fluid.
 - Only one copy can run at a time.
-- Autostart is optional and bound to the path of the executable.
+- Autostart is optional and bound to the exact executable command. A missing
+  default 0.26 installation can be repaired after explicit confirmation;
+  other paths or unrecognized values are left unchanged. To switch from a
+  still-installed older version, disable autostart in that version first.
+- Exit all running Clean Scroll versions before installing or uninstalling.
+  The candidate uninstaller removes only its own matching autostart value
+  when the installed executable is available. It keeps shared settings and
+  foreign values. If cleanup cannot run, it warns; check the startup entry
+  manually. No in-place upgrade or automatic autostart activation.
 
 ## Limitations
 

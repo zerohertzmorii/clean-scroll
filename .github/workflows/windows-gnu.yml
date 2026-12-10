@@ -72,3 +72,28 @@ jobs:
           $exe = 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe'
           Get-Item $exe | Select-Object Name,Length
           Get-FileHash -Algorithm SHA256 $exe
+
+      - name: Compile candidate installer
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction Stop).Source }
+          (Get-Item $iscc).VersionInfo.FileVersion
+          New-Item -ItemType Directory -Path release -Force | Out-Null
+          Copy-Item 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe' 'release/Clean Scroll.exe'
+          $out = Join-Path $env:RUNNER_TEMP 'clean-scroll-setup'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          & $iscc "/O$out" '/FClean-Scroll-Candidate-Setup' 'installer/setup.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = Join-Path $out 'Clean-Scroll-Candidate-Setup.exe'
+          Get-Item $setup | Select-Object Name,Length
+          Get-FileHash -Algorithm SHA256 $setup
+          "CANDIDATE_SETUP=$setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Smoke test installation and autostart cleanup
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          ./installer/smoke-test.ps1 -Setup $env:CANDIDATE_SETUP

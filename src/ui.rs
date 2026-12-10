@@ -315,11 +315,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let autostart = wp & 4 != 0;
             let auto_unavailable = wp & 8 != 0;
             let fluid = wp & 16 != 0;
+            let auto_repair = wp & 32 != 0;
             SetWindowTextW(GetDlgItem(hwnd, TOGGLE as i32), wide(if active { "●  Disable smoothing" } else { "○  Enable smoothing" }).as_ptr());
             SetWindowTextW(GetDlgItem(hwnd, FINE as i32), wide(if fine { "✓  Pass through fine wheel steps" } else { "○  Pass through fine wheel steps" }).as_ptr());
             let auto_button = GetDlgItem(hwnd, AUTOSTART as i32);
             EnableWindow(auto_button, (!auto_unavailable) as i32);
-            SetWindowTextW(auto_button, wide(if auto_unavailable { "Autostart unavailable" } else if autostart { "✓  Start at sign-in" } else { "○  Start at sign-in" }).as_ptr());
+            SetWindowTextW(auto_button, wide(if auto_unavailable { "Autostart unavailable" } else if auto_repair { "Repair old autostart..." } else if autostart { "✓  Start at sign-in" } else { "○  Start at sign-in" }).as_ptr());
             let profile = GetDlgItem(hwnd, PROFILE as i32);
             EnableWindow(profile, (!active) as i32);
             let profile_label = match (fluid, active) {

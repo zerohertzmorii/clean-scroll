@@ -129,9 +129,10 @@ unsafe fn refresh_ui(app: &App) {
     let window = ui::settings_window();
     if !window.is_null() {
         let auto = autostart::status();
-        let enabled = matches!(auto, Ok(Some(true)));
-        let unavailable = !matches!(auto, Ok(None) | Ok(Some(true)));
-        let flags = usize::from(app.hook.is_some()) | (usize::from(app.fine) << 1) | (usize::from(enabled) << 2) | (usize::from(unavailable) << 3) | (usize::from(app.fluid) << 4);
+        let enabled = matches!(auto, Ok(autostart::Status::Current));
+        let repair = matches!(auto, Ok(autostart::Status::StaleKnown));
+        let unavailable = matches!(auto, Err(_) | Ok(autostart::Status::Foreign));
+        let flags = usize::from(app.hook.is_some()) | (usize::from(app.fine) << 1) | (usize::from(enabled) << 2) | (usize::from(unavailable) << 3) | (usize::from(app.fluid) << 4) | (usize::from(repair) << 5);
         SendMessageW(window, ui::UI_REFRESH, flags, ((app.smoothing << 16) | app.speed) as isize);
     }
 }
@@ -156,8 +157,9 @@ unsafe fn show_menu(hwnd: HWND, active: bool, fine: bool, fluid: bool, speed: u3
     item(menu, SMOOTH_240, "Smoothing 240 ms", smoothing == 240);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     match autostart::status() {
-        Ok(None) => item(menu, AUTOSTART, "Start at sign-in", false),
-        Ok(Some(true)) => item(menu, AUTOSTART, "Start at sign-in", true),
+        Ok(autostart::Status::Absent) => item(menu, AUTOSTART, "Start at sign-in", false),
+        Ok(autostart::Status::Current) => item(menu, AUTOSTART, "Start at sign-in", true),
+        Ok(autostart::Status::StaleKnown) => item(menu, AUTOSTART, "Repair old autostart...", false),
         _ => { AppendMenuW(menu, MF_STRING | MF_GRAYED, AUTOSTART as usize, wide("Autostart unavailable").as_ptr()); },
     }
     item(menu, QUIT, "Exit", false);
@@ -195,7 +197,17 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
         FINE => { app.fine = !app.fine; WheelHook::set_pass_small_deltas(app.fine); save_settings(hwnd, app); }
         PROFILE if app.hook.is_none() => { app.fluid = !app.fluid; save_settings(hwnd, app); }
         AUTOSTART => match autostart::status() {
-            Ok(value) => { if let Err(e) = autostart::set(value.is_none()) { error(hwnd, &e); } },
+            Ok(autostart::Status::Absent) => { if let Err(e) = autostart::set(true) { error(hwnd, &e); } },
+            Ok(autostart::Status::Current) => { if let Err(e) = autostart::set(false) { error(hwnd, &e); } },
+            Ok(autostart::Status::StaleKnown) => {
+                let answer = MessageBoxW(hwnd,
+                    wide("The old default Clean Scroll 0.26 executable is missing. Replace that autostart entry with this executable and start it at sign-in?").as_ptr(),
+                    wide("Repair autostart").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+                if answer == IDYES {
+                    if let Err(e) = autostart::repair_stale() { error(hwnd, &e); }
+                }
+            },
+            Ok(autostart::Status::Foreign) => error(hwnd, "Another executable or an unrecognized entry owns CleanScroll autostart. It will not be changed."),
             Err(e) => error(hwnd, &e),
         },
         SPEED_75 | SPEED_100 | SPEED_150 => {
@@ -293,12 +305,26 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
 
 fn main() {
     unsafe {
+        let mut args = std::env::args_os().skip(1);
+        let cleanup = args.next().is_some_and(|arg| arg == "--remove-own-autostart") && args.next().is_none();
         let mutex = CreateMutexW(null(), 0, wide("Local\\CleanScroll-0.1-SingleInstance").as_ptr());
-        if mutex.is_null() { error(null_mut(), "Could not create the single-instance lock."); return; }
+        if mutex.is_null() {
+            if cleanup { std::process::exit(2); }
+            error(null_mut(), "Could not create the single-instance lock.");
+            return;
+        }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
+            if cleanup { std::process::exit(2); }
             MessageBoxW(null_mut(), wide("Clean Scroll is already running in the notification area. Exit the other version first.").as_ptr(), wide("Clean Scroll 0.26").as_ptr(), MB_OK);
             return;
+        }
+        // Explicit uninstaller maintenance mode: no window, hook, tray,
+        // preference loading or setting changes. Use the same instance lock.
+        if cleanup {
+            let code = if autostart::remove_own_entry().is_ok() { 0 } else { 1 };
+            CloseHandle(mutex);
+            std::process::exit(code);
         }
         let instance = GetModuleHandleW(null());
         let class_name = wide("CleanScrollTrayWindow01");
@@ -329,8 +355,8 @@ fn main() {
             },
             Err(message) => error(hwnd, &message),
         }
-        // The installer requests this once after installation. Normal launches,
-        // including the application's autostart entry, do not pass this flag.
+        // An explicit launch can open settings. Normal launches, including
+        // autostart and installer-created shortcuts, do not pass this flag.
         if std::env::args_os().skip(1).any(|arg| arg == "--show-settings") {
             queue_event(hwnd, Event::OpenSettings);
         }
