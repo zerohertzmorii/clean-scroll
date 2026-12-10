@@ -120,19 +120,27 @@ function Wait-State([Diagnostics.Process]$App, [bool]$Enabled) {
     } while ($watch.Elapsed.TotalSeconds -lt 10)
     throw "Smoothing UI did not reach the expected state: $wanted"
 }
-function Save-OwnedWindow([Diagnostics.Process]$App, [IntPtr]$Window, [string]$Path) {
+function Save-OwnedWindow([Diagnostics.Process]$App, [IntPtr]$Window, [string]$Path, [switch]$LegacyLabels) {
     # PrintWindow may block indefinitely. Only the spawned helper is killed.
     if ($App.HasExited) { throw 'The target process has exited.' }
     $helper = Join-Path $PSScriptRoot 'capture-owned-window.ps1'
     $shell = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' })
     $pending = "$Path.pending.png"
-    if ((Test-Path -LiteralPath $Path) -or (Test-Path -LiteralPath $pending)) { throw 'Refusing to overwrite an existing diagnostic.' }
+    $stdout = "$Path.capture.stdout.txt"
+    $stderr = "$Path.capture.stderr.txt"
+    foreach ($output in @($Path,$pending,$stdout,$stderr)) {
+        if (Test-Path -LiteralPath $output) { throw 'Refusing to overwrite an existing diagnostic.' }
+    }
     $capture = $null
     try {
         $arguments = @('-NoProfile','-NonInteractive','-File',('"{0}"' -f $helper),
             '-TargetProcessId',$App.Id,'-StartTicks',$App.StartTime.ToUniversalTime().Ticks,
             '-WindowHandle',$Window.ToInt64(),'-OutputPath',('"{0}"' -f $pending))
-        $capture = Start-Process -FilePath $shell -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        if ($LegacyLabels) { $arguments += '-LegacyLabels' }
+        # Explicit stdio handles keep the child's environment on the direct
+        # process-start path, including packaged PowerShell installations.
+        $capture = Start-Process -FilePath $shell -ArgumentList $arguments -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         if (-not $capture.WaitForExit(15000)) {
             $capture.Kill()
             if (-not $capture.WaitForExit(2000)) { throw 'Capture helper did not terminate after timeout.' }
@@ -236,7 +244,7 @@ try {
                 $entry.before = $before.Text
                 if ($visible -and $index -le 2) {
                     try {
-                        Save-OwnedWindow $app $before.Handle (Join-Path $root "$label-window.png")
+                        Save-OwnedWindow $app $before.Handle (Join-Path $root "$label-window.png") -LegacyLabels:($role -eq 'reference')
                         $entry['window_capture'] = 'saved; requires human visual inspection'
                     } catch {
                         $entry['window_capture'] = "unavailable: $($_.Exception.Message)"

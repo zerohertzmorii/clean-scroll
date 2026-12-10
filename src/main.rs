@@ -287,7 +287,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
     match event {
         Event::OpenSettings => match ui::open(hwnd) {
-            Ok(_) => refresh_ui(app),
+            Ok(window) => {
+                refresh_ui(app);
+                ui::paint_opened_window(window);
+            }
             Err(message) => error(hwnd, message),
         },
         Event::ShowMenu => {

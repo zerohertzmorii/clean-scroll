@@ -487,6 +487,15 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
 }
 pub fn pointer_message(msg:u32)->bool{matches!(msg,WM_NCCREATE|WM_NOTIFY|WM_DRAWITEM|WM_DPICHANGED)}
 
+// Finish the first frame after the model has been applied. The parent uses
+// WS_CLIPCHILDREN: painting only it does not paint unchanged labels, sliders
+// and Exit. This runs once per explicit open, on our own GUI thread; no timer,
+// external pointer-message exception or retained drawing buffer is needed.
+pub unsafe fn paint_opened_window(hwnd:HWND){
+    if hwnd.is_null()||settings_window()!=hwnd{return;}
+    RedrawWindow(hwnd,null(),null_mut(),RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN);
+}
+
 pub unsafe fn open(owner:HWND)->Result<HWND,&'static str>{
     let existing=settings_window();
     if !existing.is_null(){ShowWindow(existing,SW_RESTORE);SetForegroundWindow(existing);return Ok(existing);}
@@ -612,6 +621,15 @@ mod tests{
             assert_eq!(SendMessageW(speed,TBM_GETPOS,0,0),100);
             assert_eq!(SendMessageW(smooth,TBM_GETPOS,0,0),160);
             assert_eq!(pop(),None);
+            // Force dirty children that UI_REFRESH does not otherwise redraw
+            // when their values are unchanged. The open path must paint all of
+            // them before returning to the input loop, not just the parent.
+            for (id,_) in LAYOUT{InvalidateRect(GetDlgItem(w,id as i32),null(),0);}
+            paint_opened_window(w);
+            assert_eq!(GetUpdateRect(w,null_mut(),0),0);
+            for (id,_) in LAYOUT{
+                assert_eq!(GetUpdateRect(GetDlgItem(w,id as i32),null_mut(),0),0,"unpainted control {id}");
+            }
             drop(v);
             assert_ne!(DestroyWindow(w),0);
             assert!(settings_window().is_null());
