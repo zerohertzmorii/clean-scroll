@@ -66,11 +66,18 @@ struct App {
     fluid: bool,
     settings_dirty: bool,
     icon: HICON,
+    paused_icon: HICON,
+}
+
+impl App {
+    fn tray_icon(&self) -> HICON {
+        if self.hook.is_some() { self.icon } else { self.paused_icon }
+    }
 }
 
 impl Default for App {
     fn default() -> Self {
-        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, icon: null_mut() }
+        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, icon: null_mut(), paused_icon: null_mut() }
     }
 }
 
@@ -102,27 +109,6 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
     let n = text.len().min(data.szTip.len());
     data.szTip[..n].copy_from_slice(&text[..n]);
     Shell_NotifyIconW(action, &data) != 0
-}
-
-// A small, self-contained C-shaped mark with a cyan flow and magenta accent.
-unsafe fn create_logo(instance: windows_sys::Win32::Foundation::HINSTANCE) -> HICON {
-    let mut pixels = [0u8; 32 * 32 * 4];
-    let mask = [0u8; 32 * 4];
-    for y in 0i32..32 {
-        for x in 0i32..32 {
-            let i = ((y * 32 + x) * 4) as usize;
-            let dx = x - 15;
-            let dy = y - 15;
-            let r2 = dx * dx + dy * dy;
-            if r2 < 225 {
-                let ring = (85..=169).contains(&r2) && !(dx > 5 && dy.abs() < 5);
-                let flow = (x >= 11 && x <= 22) && (dy - (x - 16) / 3).abs() <= 1;
-                let (r, g, b) = if flow { (110, 250, 240) } else if ring && dy > 5 { (215, 65, 230) } else if ring { (39, 208, 235) } else { (15, 23, 40) };
-                pixels[i..i + 4].copy_from_slice(&[b, g, r, 255]);
-            }
-        }
-    }
-    CreateIcon(instance, 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr())
 }
 
 unsafe fn refresh_ui(app: &App) {
@@ -192,7 +178,7 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
                     Err(e) => error(hwnd, &e),
                 }
             }
-            tray(hwnd, NIM_MODIFY, app.hook.is_some(), app.icon);
+            tray(hwnd, NIM_MODIFY, app.hook.is_some(), app.tray_icon());
             save_settings(hwnd, app);
         }
         FINE => { app.fine = !app.fine; WheelHook::set_pass_small_deltas(app.fine); save_settings(hwnd, app); }
@@ -282,7 +268,7 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             app.settings_dirty = true;
             if SetTimer(hwnd, 2, 500, None) == 0 { save_settings(hwnd, app); }
         }
-        Event::TaskbarCreated => { tray(hwnd, NIM_ADD, app.hook.is_some(), app.icon); }
+        Event::TaskbarCreated => { tray(hwnd, NIM_ADD, app.hook.is_some(), app.tray_icon()); }
         Event::Save => {
             KillTimer(hwnd, 2);
             if app.settings_dirty { save_settings(hwnd, app); }
@@ -294,7 +280,7 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
                 app.hook.take();
                 KillTimer(hwnd, 1);
                 save_settings(hwnd, app);
-                tray(hwnd, NIM_MODIFY, false, app.icon);
+                tray(hwnd, NIM_MODIFY, false, app.tray_icon());
                 refresh_ui(app);
                 error(hwnd, &format!("{message}\n\nSmoothing is disabled. Pending motion will not be replayed. You can try enabling smoothing again."));
             }
@@ -334,13 +320,14 @@ fn main() {
         let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.26").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { error(null_mut(), "Could not create the background window."); CloseHandle(mutex); return; }
         let mut app = App::default();
-        app.icon = create_logo(instance);
-        let owns_icon = !app.icon.is_null();
-        if !owns_icon { app.icon = LoadIconW(null_mut(), IDI_APPLICATION); }
-        if !tray(hwnd, NIM_ADD, false, app.icon) {
+        // Shared embedded icon groups: the resource loader owns these handles.
+        app.icon = LoadIconW(instance, 1usize as _);
+        if app.icon.is_null() { app.icon = LoadIconW(null_mut(), IDI_APPLICATION); }
+        app.paused_icon = LoadIconW(instance, 2usize as _);
+        if app.paused_icon.is_null() { app.paused_icon = app.icon; }
+        if !tray(hwnd, NIM_ADD, false, app.tray_icon()) {
             MAILBOX.with(|m| m.borrow_mut().close());
             DestroyWindow(hwnd);
-            if owns_icon { DestroyIcon(app.icon); }
             CloseHandle(mutex);
             error(null_mut(), "Could not create the notification-area icon.");
             return;
@@ -409,7 +396,6 @@ fn main() {
         app.hook.take();
         tray(hwnd, NIM_DELETE, false, app.icon);
         if IsWindow(hwnd) != 0 { DestroyWindow(hwnd); }
-        if owns_icon { DestroyIcon(app.icon); }
         CloseHandle(mutex);
         if mailbox_failed { error(null_mut(), "The application could not queue a window event safely. Smoothing has stopped."); }
         if let Some(message) = message_error { error(null_mut(), &message); }

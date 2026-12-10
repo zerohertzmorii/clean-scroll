@@ -58,6 +58,13 @@ jobs:
           Get-ComputerInfo -Property WindowsProductName,WindowsVersion,OsBuildNumber
           git rev-parse HEAD
 
+      - name: Verify generated icon assets
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          node scripts/generate-icons.mjs --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run existing non-ignored tests
         shell: pwsh
         run: |
