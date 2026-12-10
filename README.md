@@ -1,114 +1,77 @@
 # Clean Scroll
 
-Mouse wheel smoothing targeting Windows 10 and Windows 11 x64.
-The `v0.27-windows` branch prepares version 0.27.0 as a preview candidate.
-Focused Windows 10 checks have been completed, but full Windows 10/11 client
-acceptance is still open. See [preview status](docs/v0.27-preview.md).
+<img src="assets/clean-scroll.svg" alt="Clean Scroll icon" width="64">
 
-A low-level mouse hook captures wheel events and re-sends them as a short series
-of smaller steps, so scrolling keeps moving briefly after the wheel stops.
-
-Two profiles:
-
-- **Classic** - cubic ease-out with a nominal tail of three times the smoothing
-  setting (160 ms means up to 480 ms for an isolated impulse).
-- **Fluid** - experimental cubic ease-out with a nominal tail equal to the
-  setting (160 ms means up to 160 ms). This is not a spring simulation.
-
-New impulses restart the remaining curve. A direction reversal combines with
-remaining movement. Whole-number output can finish before the nominal tail;
-fractional movement is retained for later input. The worker sleeps when that
-remainder cannot produce another whole wheel unit. A duration change during
-that dormant period is observed at the next processing boundary; subsequent
-rounding can land in a different batch without changing the accounted distance.
-
-Settings are stored per user under `HKCU\Software\CleanScroll`.
+Smooth mouse wheel scrolling for Windows. Clean Scroll runs in the notification
+area and turns wheel notches into short, eased scroll animations. Written in
+Rust using native Win32 controls.
 
 ## Download
 
-Prebuilt packages are on the
-[releases page](https://github.com/zerohertzmorii/clean-scroll/releases).
-The executable is not code signed, so Windows SmartScreen may warn on the first
-launch.
+- [Stable — 0.26.0](https://github.com/zerohertzmorii/clean-scroll/releases/tag/v0.26.0)
+- [Preview — 0.27.0 Preview 1](https://github.com/zerohertzmorii/clean-scroll/releases/tag/v0.27.0-preview.1)
 
-## Build
+Use the portable ZIP to try it without installing. Extract it and run
+`Clean Scroll.exe`. The setup executable installs it for your Windows user
+and adds a Start menu shortcut.
 
-Validated with Rust `1.100.0-x86_64-pc-windows-gnu` and a MinGW-w64 toolchain
-(`gcc`, `dlltool`, `windres`). If `windres` is not in `PATH`, point the
-`WINDRES` environment variable at it. The build is set up for the GNU
-toolchain; an MSVC build and an older minimum Rust version have not been verified.
+The 0.27 preview targets Windows 10 and 11 (x64). Windows 10 testing is partial;
+Windows 11 client testing is still pending. Both packages are unsigned, so
+SmartScreen may warn. Download from this repository and check the SHA-256
+checksums in the release.
 
-```
+## Usage
+
+Left-click the tray icon to open settings, or right-click for the menu.
+
+- Enable smoothing and adjust speed and smoothing time to taste.
+- **Classic** has a longer tail (up to three times the smoothing setting).
+  **Fluid** is experimental and uses a shorter tail.
+- Fine wheel steps can pass through unchanged. Ctrl, Shift and Alt wheel
+  gestures also bypass smoothing in 0.27.
+- Turn smoothing off before changing profiles.
+- Close the window to keep the app running. Choose **Exit** to stop it.
+- Enable **Start at sign-in** if you want it to launch with Windows.
+
+Settings are stored in `HKCU\Software\CleanScroll`, including for the portable
+build. Only one version can run at a time. Version 0.27 installs separately
+from 0.26 and keeps the existing preferences. Close Clean Scroll before
+installing or uninstalling. To switch versions, turn off autostart in the old
+version first; the new version will not take over a foreign startup entry.
+
+## Known limitations
+
+Scroll delivery depends on the application. Some programs accumulate small
+wheel deltas, and elevated windows can reject synthetic input. Touchpads and
+high-resolution wheels have not been comprehensively tested. If smoothing
+stops working, try turning it off and on again.
+
+See the [preview notes](https://github.com/zerohertzmorii/clean-scroll/blob/v0.27.0-preview.1/docs/v0.27-preview.md) for the current test coverage and
+known display issues.
+
+## Build from source
+
+Use Rust's x86-64 Windows GNU toolchain and MinGW-w64 (`gcc`, `dlltool`,
+`windres`). The version below is the one used in CI. If needed, set
+`WINDRES` to the resource compiler's path.
+
+```powershell
 rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal
 cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu
 cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu
 ```
 
-## Usage
+See [development notes](https://github.com/zerohertzmorii/clean-scroll/blob/v0.27.0-preview.1/docs/development.md) for the source layout, tests and
+installer build.
 
-- Left-click the tray icon to open the settings, right-click for the menu.
-  Closing the settings window does not exit the application.
-- The redesigned native settings window has separate Classic and Fluid choices,
-  live slider values, a clear enable action, and explicit preference states.
-  Turn smoothing off before switching profiles. The tray icon uses a distinct
-  pause symbol while smoothing is disabled. DPI and system high-contrast
-  handling require native Windows client acceptance.
-- Only one copy can run at a time.
-- Autostart is optional and bound to the exact executable command. A missing
-  default 0.26 installation can be repaired after explicit confirmation;
-  other paths or unrecognized values are left unchanged. To switch from a
-  still-installed older version, disable autostart in that version first.
-  Commands longer than the Windows Run limit of 260 UTF-16 code units,
-  including quotes, are refused before changing the registry.
-- Exit all running Clean Scroll versions before installing or uninstalling.
-  The candidate uninstaller removes only its own matching autostart value
-  when the installed executable is available. It keeps shared settings and
-  foreign values. If cleanup cannot run, it warns; check the startup entry
-  manually. Version 0.27 uses a separate installer identity and default folder
-  from 0.26. Existing 0.27 registrations, recognized legacy directories and
-  existing destinations are refused. No in-place upgrade or automatic autostart
-  activation. Installed versions share the settings and single-instance guard.
+## Feedback
 
-## Limitations
+[Open an issue](https://github.com/zerohertzmorii/clean-scroll/issues) with the
+Clean Scroll version, Windows version, affected application and steps to
+reproduce the problem. Remove personal paths and other private information
+from any attachments.
 
-- Full Windows 10/11 client acceptance is still pending. Server CI is not client testing.
-- Touchpads, Firefox and elevated windows are not fully tested. Some
-  applications collect small wheel deltas, and elevated windows may reject
-  synthetic input.
-- Ctrl, Shift and Alt wheel gestures bypass smoothing in the development
-  candidate. Pending smoothing is cancelled on detected modifier, focus,
-  capture, foreground or hovered-window changes. These checks are best effort:
-  Windows does not atomically bind a synthetic wheel event to the sampled
-  context, and applications can have multiple scroll areas in one window.
-- The development candidate bounds combined queued and in-flight scaled
-  motion. An overload passes the triggering wheel input through unscaled and
-  cancels the old tail instead of silently clamping accepted input. Stale
-  frames and insertion failures also discard pending motion rather than replay it.
-- The hook is global and the executable is not signed.
-- Windows can remove a low-level hook without a reliable notification. If
-  smoothing stops, toggle it off and on again. The enabled indicator describes
-  local state; it is not proof of hook registration. Detected worker, wait,
-  output and accounting failures disable smoothing and report their cause.
+Clean Scroll processes wheel input locally. It has no network client or
+telemetry.
 
-## Validation and resource measurements
-
-The candidate workflow builds and tests on Windows Server 2022 and 2025,
-compiles and smoke-tests the installer, and explicitly runs the three isolated
-hook lifecycle/idle tests on the hosted desktop. Those tests do not generate or
-verify physical mouse input. W7 repeats the model frame-count comparison and collects short
-W6/candidate process-resource samples on the same runner, retaining raw data
-and exact binary hashes in Actions artifacts. They are review builds, not a
-published release or proof of a client performance improvement.
-
-See [implementation and validation](docs/v0.27-validation.md) and
-[Windows client acceptance and measurement procedure](docs/windows-client-acceptance.md).
-
-## Privacy and release evidence
-
-The application performs its wheel processing locally and has no telemetry or
-network client. Public packages are built on hosted CI from reviewed source
-files, not from personal computers. Keep raw client results, system inventories,
-local paths, screenshots and registry exports private. Publish only reviewed,
-non-identifying technical summaries. The ignore rules reduce accidental staging
-but do not prevent a forced commit. Inspect staged changes and author metadata
-before publishing.
+[Changelog](CHANGELOG.md) · [MIT license](LICENSE)

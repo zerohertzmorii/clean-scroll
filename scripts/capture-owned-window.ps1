@@ -82,57 +82,68 @@ namespace CleanScroll {
     $previousDpi=[CleanScroll.CaptureWindow]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
     if ($previousDpi -eq [IntPtr]::Zero) { throw 'Could not establish physical, per-monitor screenshot coordinates.' }
     try {
-    $bounds=[CleanScroll.CaptureWindow]::Bounds($window,$TargetProcessId)
-    $width=$bounds.Right-$bounds.Left
-    $height=$bounds.Bottom-$bounds.Top
-    if ($width -lt 100 -or $height -lt 100 -or $width -gt 4096 -or $height -gt 4096) { throw "Invalid screenshot dimensions: ${width}x${height}" }
-    $bitmap=[Drawing.Bitmap]::new($width,$height)
-    try {
-        $graphics=[Drawing.Graphics]::FromImage($bitmap)
-        try {
-            $graphics.Clear([Drawing.Color]::FromArgb(219,17,212))
-            $dc=$graphics.GetHdc()
-            try { if (![CleanScroll.CaptureWindow]::Render($window,$TargetProcessId,$dc)) { throw 'PrintWindow failed.' } }
-            finally { $graphics.ReleaseHdc($dc) }
-            $colors=[Collections.Generic.HashSet[int]]::new()
-            for ($y=0;$y -lt $height;$y+=8) {
-                for ($x=0;$x -lt $width;$x+=8) { [void]$colors.Add($bitmap.GetPixel($x,$y).ToArgb()) }
-            }
-            if ($colors.Count -lt 5) { throw 'Rendered image is uniform or incomplete.' }
-            # The Win10 return contained a colorful parent but completely blank
-            # labels, trackbars and Exit. Check those actual child rectangles,
-            # not a golden image or a ClearType-dependent color threshold.
-            $controlIds = if ($LegacyLabels) { @(210,211,103) } else { @(212,210,213,211,103) }
-            foreach ($id in $controlIds) {
-                $r=[CleanScroll.CaptureWindow]::ChildBounds($window,$TargetProcessId,$id)
-                $left=$r.Left-$bounds.Left
-                $top=$r.Top-$bounds.Top
-                $right=$r.Right-$bounds.Left
-                $bottom=$r.Bottom-$bounds.Top
-                if ($left -lt 0 -or $top -lt 0 -or $right -gt $width -or $bottom -gt $height -or
-                    $right-$left -le 4 -or $bottom-$top -le 4) {
-                    throw "Owned control $id is missing or clipped in the screenshot."
-                }
-                $first=$bitmap.GetPixel($left+2,$top+2).ToArgb()
-                $varied=$false
-                for ($y=$top+2;$y -lt $bottom-2 -and !$varied;$y++) {
-                    for ($x=$left+2;$x -lt $right-2;$x++) {
-                        if ($bitmap.GetPixel($x,$y).ToArgb() -ne $first) { $varied=$true; break }
+        # A rejected PrintWindow capture is retained as evidence. Retry once,
+        # within the supervisor's original deadline, without changing the app.
+        for ($attempt=1; $attempt -le 2; $attempt++) {
+            $bounds=[CleanScroll.CaptureWindow]::Bounds($window,$TargetProcessId)
+            $width=$bounds.Right-$bounds.Left
+            $height=$bounds.Bottom-$bounds.Top
+            if ($width -lt 100 -or $height -lt 100 -or $width -gt 4096 -or $height -gt 4096) { throw "Invalid screenshot dimensions: ${width}x${height}" }
+            $bitmap=[Drawing.Bitmap]::new($width,$height)
+            try {
+                $graphics=[Drawing.Graphics]::FromImage($bitmap)
+                try {
+                    $graphics.Clear([Drawing.Color]::FromArgb(219,17,212))
+                    $dc=$graphics.GetHdc()
+                    try { if (![CleanScroll.CaptureWindow]::Render($window,$TargetProcessId,$dc)) { throw 'PrintWindow failed.' } }
+                    finally { $graphics.ReleaseHdc($dc) }
+                    $colors=[Collections.Generic.HashSet[int]]::new()
+                    for ($y=0;$y -lt $height;$y+=8) {
+                        for ($x=0;$x -lt $width;$x+=8) { [void]$colors.Add($bitmap.GetPixel($x,$y).ToArgb()) }
                     }
-                }
-                if (!$varied) { throw "Owned control $id is blank in the screenshot." }
-                Write-Host "Rendered control $id is nonuniform and inside ${width}x${height}."
-            }
-            $after=[CleanScroll.CaptureWindow]::Bounds($window,$TargetProcessId)
-            if ($after.Left -ne $bounds.Left -or $after.Top -ne $bounds.Top -or
-                $after.Right -ne $bounds.Right -or $after.Bottom -ne $bounds.Bottom) {
-                throw 'Window geometry changed during capture; no stable image accepted.'
-            }
-            if ($target.HasExited) { throw 'Target process exited during capture.' }
-            $stream=[IO.File]::Open($OutputPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-            try { $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png) }
-            finally { $stream.Dispose() }
-        } finally { $graphics.Dispose() }
-    } finally { $bitmap.Dispose() }
+                    $blank=[Collections.Generic.List[int]]::new()
+                    # The older reference uses a different layout. Current candidates
+                    # must render all ten native controls, including autostart.
+                    $controlIds = if ($LegacyLabels) { @(210,211,103) } else { @(100,105,106,212,210,213,211,101,102,103) }
+                    foreach ($id in $controlIds) {
+                        $r=[CleanScroll.CaptureWindow]::ChildBounds($window,$TargetProcessId,$id)
+                        $left=$r.Left-$bounds.Left
+                        $top=$r.Top-$bounds.Top
+                        $right=$r.Right-$bounds.Left
+                        $bottom=$r.Bottom-$bounds.Top
+                        if ($left -lt 0 -or $top -lt 0 -or $right -gt $width -or $bottom -gt $height -or
+                            $right-$left -le 4 -or $bottom-$top -le 4) {
+                            throw "Owned control $id is missing or clipped in the screenshot."
+                        }
+                        $first=$bitmap.GetPixel($left+2,$top+2).ToArgb()
+                        $varied=$false
+                        for ($y=$top+2;$y -lt $bottom-2 -and !$varied;$y++) {
+                            for ($x=$left+2;$x -lt $right-2;$x++) {
+                                if ($bitmap.GetPixel($x,$y).ToArgb() -ne $first) { $varied=$true; break }
+                            }
+                        }
+                        if (!$varied) { $blank.Add($id) }
+                    }
+                    $after=[CleanScroll.CaptureWindow]::Bounds($window,$TargetProcessId)
+                    if ($after.Left -ne $bounds.Left -or $after.Top -ne $bounds.Top -or
+                        $after.Right -ne $bounds.Right -or $after.Bottom -ne $bounds.Bottom) {
+                        throw 'Window geometry changed during capture; no stable image accepted.'
+                    }
+                    if ($target.HasExited) { throw 'Target process exited during capture.' }
+                    $valid=$colors.Count -ge 5 -and $blank.Count -eq 0
+                    $destination=if ($valid) { $OutputPath } else { $OutputPath + ".rejected-$attempt.png" }
+                    $stream=[IO.File]::Open($destination,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                    try { $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png) }
+                    finally { $stream.Dispose() }
+                    if ($valid) {
+                        Write-Host "Capture attempt $attempt passed: $($controlIds.Count) controls inside $($width)x$($height)."
+                        break
+                    }
+                    Write-Warning "Capture attempt $attempt incomplete. Uniform controls: $($blank -join ','); sampled colors: $($colors.Count)."
+                    if ($attempt -eq 2) { throw 'Both owned-window capture attempts were incomplete.' }
+                } finally { $graphics.Dispose() }
+            } finally { $bitmap.Dispose() }
+            Start-Sleep -Milliseconds 300
+        }
     } finally { [void][CleanScroll.CaptureWindow]::SetThreadDpiAwarenessContext($previousDpi) }
 } finally { $target.Dispose() }

@@ -1,4 +1,4 @@
-//! W7: event-driven native settings window; no GUI runtime or idle animation.
+//! Event-driven native settings window; no GUI runtime or idle animation.
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;

@@ -1,7 +1,7 @@
 # Windows client acceptance and resource measurements
 
-This is the W6 execution checklist for the `v0.27-windows` development candidate.
-It is a procedure, not a passed test report. Linux remains a separate workstream.
+This procedure records Windows client testing for the preview and future stable
+release. It is not a passed test report. Linux support is separate.
 The original comparison baseline is commit
 [`6bd1ffc76657525569c6ba4708b78b70803f7a59`](https://github.com/zerohertzmorii/clean-scroll/commit/6bd1ffc76657525569c6ba4708b78b70803f7a59).
 
@@ -18,15 +18,15 @@ VMs. Its Server image results cannot be relabeled as normal-user client results.
 See [GitHub runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 and the [Windows Server 2025 image inventory](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md).
 
-W6's CI measurement design compares the exact W5 reference with the W6 candidate
+The CI measurements compare a pinned reference with the candidate
 on the **same hosted runner**, in alternating ABBA order. It samples three idle
 states: smoothing disabled with settings closed, disabled with settings visible,
 and Classic enabled with settings closed. This is a short Server observation,
 not an active-scroll benchmark, a ten-minute client idle test, or a release gate
 pass. Refer to the corresponding workflow log and JSON artifacts for executed
 durations, hashes and results. The design alone is not evidence that a run passed.
-W5-to-W6 findings also do not quantify the total change from the original v0.26
-baseline; that needs its own comparable measurements.
+The hosted comparison does not quantify the total change from the original
+v0.26 baseline; that needs its own comparable client measurements.
 
 `scripts/measure-ci-idle.ps1` performs those 12 short runs (12 seconds sampled
 after 2 seconds of warmup). It refuses non-hosted environments, an existing app
@@ -39,12 +39,12 @@ report with the state checks, artifact identity and cleanup/result status. The
 button checks establish the application's local enabled state, not continued
 Windows hook registration. These observations cannot prove physical input works.
 
-Required client matrix from the project plan; **all client results remain pending
-until a dated report and exact artifact hashes are attached**:
+Planned client coverage. Partial observations below refer to earlier development
+builds, not an unrestricted acceptance of the packaged preview:
 
 | Target | Function/UI/session | Installer/autostart | Resources and latency |
 |---|---|---|---|
-| Windows 10 22H2 x64 | Not executed | Not executed | Not executed |
+| Windows 10 22H2 x64 | Partial | Not executed | Idle only, partial |
 | Windows 11 25H2 x64 | Not executed | Not executed | Not executed |
 | Windows 11 26H2 x64 | Not executed | Not executed | Not executed |
 
@@ -63,9 +63,9 @@ rechecks. The published package version is not a unique identifier for this
 development branch. Also hash the baseline EXE.
 
 Run reference and candidate **sequentially on the same machine**. They share the
-single-instance guard and preferences. Use a disposable test account or carefully
-record the intended preferences; do not overwrite a real user's Registry to make
-a benchmark convenient. Keep speed, nominal smoothing, Classic/Fluid, fine-wheel
+single-instance guard and preferences. For portable tests on an existing account, back up and restore only the app's
+preferences. Reserve destructive installation or session tests for a disposable
+environment. Keep speed, nominal smoothing, Classic/Fluid, fine-wheel
 bypass, enabled state, settings-window visibility, power plan and target workload
 the same within each comparison. Test normal-user operation with UAC enabled
 first; elevated target applications are a separate case.
@@ -196,10 +196,10 @@ OS build, exact artifact hash, reproduction steps and observed result.
 | Installation | Fresh/repeated install; running-instance and existing-directory refusal; own/foreign/malformed/stale autostart; explicit repair; real sign-in; portable moves; denied writes; own-only cleanup; retained settings |
 
 The three normally ignored global-hook tests remain a separate, serialized
-activity. W6 explicitly selects them on a disposable hosted interactive desktop;
+activity. CI explicitly selects them on a disposable hosted interactive desktop;
 they do not become part of the ordinary test invocation or run on arbitrary
-self-hosted desktops. A full client report, including actual input delivery and
-comparable resource results, is required to close the Windows release gate.
+self-hosted desktops. A full client report, including actual input delivery and comparable resource
+results, is required before promoting a preview to a stable Windows release.
 
 ## Evidence handling
 

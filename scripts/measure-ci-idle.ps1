@@ -206,7 +206,7 @@ foreach ($role in @('reference', 'candidate')) {
 $runs = [Collections.Generic.List[object]]::new()
 $summary = [ordered]@{
     status = 'running'; reference = $artifacts.reference; candidate = $artifacts.candidate
-    comparison = 'W6 versus candidate, same hosted runner; ABBA within each idle scenario'
+    comparison = 'Pinned reference versus candidate, same hosted runner; ABBA within each idle scenario'
     scope = 'Short Windows Server idle observations; no physical input, active-scroll benchmark, hook-health proof, or Windows 10/11 acceptance.'
     duration_seconds = 12; warmup_seconds = 2; interval_milliseconds = 1000
     runs = $runs; failure = $null
@@ -308,4 +308,4 @@ try {
 catch { $failure = $_; $summary.status = 'failed'; $summary.failure = $_.Exception.Message }
 finally { Write-NewJson (Join-Path $root 'ci-idle-summary.json') $summary }
 if ($null -ne $failure) { throw $failure }
-Write-Output 'CI idle observations complete: 12 runs, three scenarios, W6/reference and candidate in ABBA order.'
+Write-Output 'CI idle observations complete: 12 runs, three scenarios, reference and candidate in ABBA order.'

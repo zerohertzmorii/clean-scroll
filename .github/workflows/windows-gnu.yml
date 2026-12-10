@@ -1,8 +1,8 @@
-name: Windows GNU validation (v0.27)
+name: Windows build and tests
 
 on:
   push:
-    branches: [v0.27-windows]
+    branches: [main, v0.27-windows, 'release/v0.27.0-preview.1']
   workflow_dispatch:
 
 permissions:
@@ -143,7 +143,7 @@ jobs:
           cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu ui::tests::live_native_settings_messages_and_lifetime -- --ignored --test-threads=1 --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Checkout pinned W8.1 interop comparison
+      - name: Checkout pinned UIA reference
         if: matrix.revision == 'candidate'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -151,7 +151,7 @@ jobs:
           path: reference-w81
           persist-credentials: false
 
-      - name: Build unchanged W8.1 interop comparison
+      - name: Build UIA reference
         if: matrix.revision == 'candidate'
         shell: pwsh
         run: |
@@ -166,7 +166,7 @@ jobs:
           ./scripts/test-ui-interop.ps1 -CandidateExe 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe' -BaselineExe 'reference-w81/target/x86_64-pc-windows-gnu/release/clean-scroll.exe' -OutputDirectory 'validation-artifacts/ui-interop'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Checkout pinned W6 comparison
+      - name: Checkout pinned curve and resource reference
         if: matrix.revision == 'candidate'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -174,7 +174,7 @@ jobs:
           path: reference-w6
           persist-credentials: false
 
-      - name: Compare curve work and build W6 reference
+      - name: Compare curves and build reference
         if: matrix.revision == 'candidate'
         shell: pwsh
         run: |
@@ -183,7 +183,7 @@ jobs:
           cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --manifest-path reference-w6/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Measure W6 and candidate on the same hosted desktop
+      - name: Measure reference and candidate on the same hosted desktop
         if: matrix.revision == 'candidate'
         shell: pwsh
         run: |
@@ -212,7 +212,7 @@ jobs:
         if: always() && matrix.revision == 'candidate'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: w8-review-${{ matrix.os }}-${{ github.sha }}
+          name: validation-${{ matrix.os }}-${{ github.sha }}
           path: validation-artifacts/
           if-no-files-found: warn
           retention-days: 30
@@ -236,3 +236,22 @@ jobs:
             release-artifacts/RELEASE-IDENTITY.json
           if-no-files-found: error
           retention-days: 30
+
+  publish-preview:
+    name: Publish preview
+    needs: build-test
+    if: github.event_name == 'push' && github.repository == 'zerohertzmorii/clean-scroll' && github.ref == 'refs/heads/release/v0.27.0-preview.1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout tested revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Verify and publish preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish-preview.py
