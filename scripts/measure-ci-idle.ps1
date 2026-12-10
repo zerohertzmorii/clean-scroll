@@ -163,13 +163,13 @@ foreach ($role in @('reference', 'candidate')) {
     $artifacts[$role] = [ordered]@{
         path = $fullPath; sha256 = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
         bytes = (Get-Item -LiteralPath $fullPath).Length
-        source_commit = $(if ($role -eq 'reference') { '2b23e4893fdebec9e9071ef2c76b4c4675f2a62f' } else { $env:GITHUB_SHA })
+        source_commit = $(if ($role -eq 'reference') { '33ae808da882323a5a5ee00fb111b039a69e879a' } else { $env:GITHUB_SHA })
     }
 }
 $runs = [Collections.Generic.List[object]]::new()
 $summary = [ordered]@{
     status = 'running'; reference = $artifacts.reference; candidate = $artifacts.candidate
-    comparison = 'W5 versus W6, same hosted runner; ABBA within each idle scenario'
+    comparison = 'W6 versus W7, same hosted runner; ABBA within each idle scenario'
     scope = 'Short Windows Server idle observations; no physical input, active-scroll benchmark, hook-health proof, or Windows 10/11 acceptance.'
     duration_seconds = 12; warmup_seconds = 2; interval_milliseconds = 1000
     runs = $runs; failure = $null
@@ -262,4 +262,4 @@ try {
 catch { $failure = $_; $summary.status = 'failed'; $summary.failure = $_.Exception.Message }
 finally { Write-NewJson (Join-Path $root 'ci-idle-summary.json') $summary }
 if ($null -ne $failure) { throw $failure }
-Write-Output 'CI idle observations complete: 12 runs, three scenarios, W5/reference and W6/candidate in ABBA order.'
+Write-Output 'CI idle observations complete: 12 runs, three scenarios, W6/reference and W7/candidate in ABBA order.'

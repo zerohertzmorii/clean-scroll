@@ -49,6 +49,8 @@ const FINE: u32 = 101;
 const AUTOSTART: u32 = 102;
 const QUIT: u32 = 103;
 const PROFILE: u32 = 104;
+const PROFILE_CLASSIC: u32 = 105;
+const PROFILE_FLUID: u32 = 106;
 const SPEED_75: u32 = 110;
 const SPEED_100: u32 = 111;
 const SPEED_150: u32 = 112;
@@ -182,7 +184,10 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
             save_settings(hwnd, app);
         }
         FINE => { app.fine = !app.fine; WheelHook::set_pass_small_deltas(app.fine); save_settings(hwnd, app); }
-        PROFILE if app.hook.is_none() => { app.fluid = !app.fluid; save_settings(hwnd, app); }
+        PROFILE | PROFILE_CLASSIC | PROFILE_FLUID if app.hook.is_none() => {
+            let fluid = match command { PROFILE_CLASSIC => false, PROFILE_FLUID => true, _ => !app.fluid };
+            if app.fluid != fluid { app.fluid = fluid; save_settings(hwnd, app); }
+        }
         AUTOSTART => match autostart::status() {
             Ok(autostart::Status::Absent) => { if let Err(e) = autostart::set(true) { error(hwnd, &e); } },
             Ok(autostart::Status::Current) => { if let Err(e) = autostart::set(false) { error(hwnd, &e); } },

@@ -46,7 +46,11 @@ cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc
 
 - Left-click the tray icon to open the settings, right-click for the menu.
   Closing the settings window does not exit the application.
-- Turn smoothing off before switching between Classic and Fluid.
+- The redesigned native settings window has separate Classic and Fluid choices,
+  live slider values, a clear enable action, and explicit preference states.
+  Turn smoothing off before switching profiles. The tray icon uses a distinct
+  pause symbol while smoothing is disabled. DPI and system high-contrast
+  handling require native Windows client acceptance.
 - Only one copy can run at a time.
 - Autostart is optional and bound to the exact executable command. A missing
   default 0.26 installation can be repaired after explicit confirmation;
@@ -86,8 +90,8 @@ cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc
 The candidate workflow builds and tests on Windows Server 2022 and 2025,
 compiles and smoke-tests the installer, and explicitly runs the three isolated
 hook lifecycle/idle tests on the hosted desktop. Those tests do not generate or
-verify physical mouse input. W6 compares model frame counts and collects short
-W5/candidate process-resource samples on the same runner, retaining raw data
+verify physical mouse input. W7 repeats the model frame-count comparison and collects short
+W6/candidate process-resource samples on the same runner, retaining raw data
 and exact binary hashes in Actions artifacts. They are review builds, not a
 published release or proof of a client performance improvement.
 

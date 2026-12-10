@@ -35,3 +35,20 @@ References: [Windows application icon construction](https://learn.microsoft.com/
 [WM_DPICHANGED](https://learn.microsoft.com/en-us/windows/win32/hidpi/wm-dpichanged),
 [trackbar controls](https://learn.microsoft.com/en-us/windows/win32/controls/trackbar-controls),
 [high contrast](https://learn.microsoft.com/en-us/windows/win32/winauto/high-contrast-parameter).
+
+## W7 implementation notes
+
+The new 432 × 486 logical-pixel layout retains ordinary HWND buttons and
+trackbars, including native keyboard navigation. Classic/Fluid choices use
+idempotent commands; the existing tray profile toggle remains supported.
+There is no animation timer. Explicit state copy and checkmarks supplement
+color. The main window uses a dirty-rectangle paint buffer, released after
+each paint; four fonts and a correctly sized header icon belong only to the
+settings view. System high-contrast colors are observed; caption uses the
+system frame if DWM rejects the dark-mode attribute. Native trackbar channel
+and thumb rectangles determine the drawing. PerMonitorV2/common-controls v6
+manifest and WM_DPICHANGED relayout are new; work-area fitting may reduce the
+effective UI scale on unusually small desktops (72 DPI floor). Test mixed-DPI,
+high contrast, keyboard focus, tray icon background and native layout at actual
+client scales; synthetic geometry and hosted smoke checks are not equivalent.
+The hook, preferences, budget, scheduler and installer scripts are unchanged.
