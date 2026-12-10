@@ -77,7 +77,11 @@ impl Drop for SmallIcon {
     fn drop(&mut self){if self.owned&&!self.handle.is_null(){unsafe{DestroyIcon(self.handle);}}}
 }
 unsafe fn small_icon_size(dpi:u32)->(i32,i32){
-    (GetSystemMetricsForDpi(SM_CXSMICON,dpi.max(96)).max(1),GetSystemMetricsForDpi(SM_CYSMICON,dpi.max(96)).max(1))
+    let metric=|index|{
+        let value=GetSystemMetricsForDpi(index,dpi.max(96));
+        if value>0{value}else{GetSystemMetrics(index).max(16)}
+    };
+    (metric(SM_CXSMICON),metric(SM_CYSMICON))
 }
 unsafe fn tray_size()->(i32,i32){small_icon_size(GetDpiForSystem())}
 
@@ -283,10 +287,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
     match event {
         Event::OpenSettings => match ui::open(hwnd) {
-            Ok(window) => {
-                let _ = window; // The settings view owns its DPI-sized caption icon.
-                refresh_ui(app);
-            }
+            Ok(_) => refresh_ui(app),
             Err(message) => error(hwnd, message),
         },
         Event::ShowMenu => {

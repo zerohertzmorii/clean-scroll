@@ -557,6 +557,99 @@ mod tests{
             assert!(LAYOUT.windows(2).any(|w|w[0].0==label&&w[1].0==slider));
         }
     }
+    // Real native controls and messages; no mouse hook, registry writes or
+    // external windows. Explicitly selected only on an isolated desktop.
+    #[test]
+    #[ignore = "Creates visible settings windows; requires an isolated interactive desktop."]
+    fn live_native_settings_messages_and_lifetime(){
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess,GetGuiResources,GR_GDIOBJECTS,GR_USEROBJECTS};
+        unsafe{
+            struct Owner(HWND);
+            impl Drop for Owner{
+                fn drop(&mut self){unsafe{
+                    let w=settings_window();
+                    if !w.is_null(){DestroyWindow(w);}
+                    DestroyWindow(self.0);
+                }}
+            }
+            let owner=Owner(CreateWindowExW(0,wide("STATIC").as_ptr(),wide("Clean Scroll test owner").as_ptr(),
+                WS_POPUP,0,0,1,1,null_mut(),null_mut(),GetModuleHandleW(null()),null()));
+            assert!(!owner.0.is_null());
+            assert!(settings_window().is_null());
+            let w=open(owner.0).expect("native settings creation");
+            let v=view_for(w).expect("settings view");
+            for (label_id,slider_id,name) in [(LABEL_SPEED,SLIDER_SPEED,"Speed"),(LABEL_SMOOTH,SLIDER_SMOOTH,"Smoothing")]{
+                let label=GetDlgItem(w,label_id as i32);
+                let slider=GetDlgItem(w,slider_id as i32);
+                assert!(!label.is_null()&&!slider.is_null());
+                assert_eq!(GetWindow(slider,GW_HWNDPREV),label);
+                assert_eq!(GetWindowLongPtrW(label,GWL_STYLE) as u32 & WS_TABSTOP,0);
+                let mut buf=[0u16;64];
+                let n=GetWindowTextW(label,buf.as_mut_ptr(),buf.len() as i32);
+                assert_eq!(String::from_utf16_lossy(&buf[..n.max(0) as usize]),name);
+            }
+            let speed=GetDlgItem(w,SLIDER_SPEED as i32);
+            let smooth=GetDlgItem(w,SLIDER_SMOOTH as i32);
+            let pop=||crate::MAILBOX.with(|m|m.borrow_mut().pop());
+            assert_eq!(pop(),None);
+            SendMessageW(speed,TBM_SETPOS,1,150);
+            SendMessageW(w,WM_HSCROLL,SB_THUMBPOSITION as usize|(999<<16),0);
+            assert_eq!(pop(),Some(Event::Value(SLIDER_SPEED,150)));
+            assert_eq!(v.speed.get(),150);
+            assert_eq!(pop(),None);
+            SendMessageW(smooth,TBM_SETPOS,1,240);
+            SendMessageW(w,WM_HSCROLL,SB_THUMBPOSITION as usize,owner.0 as isize);
+            assert_eq!(pop(),None);
+            SendMessageW(w,WM_HSCROLL,SB_THUMBPOSITION as usize,0);
+            assert_eq!(pop(),Some(Event::Value(SLIDER_SMOOTH,240)));
+            assert_eq!(v.smoothing.get(),240);
+            SendMessageW(speed,TBM_SETPOS,1,125);
+            SendMessageW(w,WM_HSCROLL,SB_THUMBPOSITION as usize,speed as isize);
+            assert_eq!(pop(),Some(Event::Value(SLIDER_SPEED,125)));
+            assert_eq!(pop(),None);
+            // Model refresh must not cause another input event.
+            SendMessageW(w,UI_REFRESH,2,((160u32<<16)|100) as isize);
+            assert_eq!(SendMessageW(speed,TBM_GETPOS,0,0),100);
+            assert_eq!(SendMessageW(smooth,TBM_GETPOS,0,0),160);
+            assert_eq!(pop(),None);
+            drop(v);
+            assert_ne!(DestroyWindow(w),0);
+            assert!(settings_window().is_null());
+            let counts=||{
+                let p=GetCurrentProcess();
+                (GetGuiResources(p,GR_GDIOBJECTS),GetGuiResources(p,GR_USEROBJECTS))
+            };
+            let mut warm=(0,0);
+            for cycle in 1..=100{
+                let window=open(owner.0).expect("reopen");
+                let view=view_for(window).expect("reopened view");
+                // Refresh the actual monitor geometry and colors, without
+                // changing desktop settings or fabricating DPI broadcasts.
+                relayout(window,&view,None,GetDpiForWindow(window),true);
+                refresh_frame(window,&view);
+                UpdateWindow(window);
+                drop(view);
+                assert_ne!(DestroyWindow(window),0);
+                assert!(settings_window().is_null());
+                // Drain our thread's posted wake and paint messages, not
+                // any other application's queue.
+                let mut msg=MSG::default();
+                while PeekMessageW(&mut msg,null_mut(),0,0,PM_REMOVE)!=0{
+                    if msg.message!=WM_QUIT&&!pointer_message(msg.message){
+                        TranslateMessage(&msg);DispatchMessageW(&msg);
+                    }
+                }
+                if cycle==10{warm=counts();}
+                if cycle==50||cycle==100{
+                    let now=counts();
+                    println!("native closed-window objects: cycle={cycle}, warm={warm:?}, now={now:?}");
+                    // A small fixed tolerance for native lazy caches, not a
+                    // claim of long-term leak freedom.
+                    assert!(now.0<=warm.0+2&&now.1<=warm.1+2);
+                }
+            }
+        }
+    }
     #[test]fn text_contrast(){
         fn lum(c:u32)->f64{let channel=|shift:u32|{let n=f64::from((c>>shift)&255)/255.0;
             if n<=0.04045{n/12.92}else{((n+0.055)/1.055).powf(2.4)}};channel(0)*0.2126+channel(8)*0.7152+channel(16)*0.0722}

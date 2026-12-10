@@ -131,6 +131,17 @@ jobs:
           cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu wheel_hook::tests::live_ -- --ignored --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify native settings messages and 100 window cycles
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or ![Environment]::UserInteractive) {
+            throw 'These tests require the isolated hosted runner desktop.'
+          }
+          cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu ui::tests::live_native_settings_messages_and_lifetime -- --ignored --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Checkout pinned W6 comparison
         if: matrix.revision == 'candidate'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -139,7 +150,7 @@ jobs:
           path: reference-w6
           persist-credentials: false
 
-      - name: Compare curve work and build W5 reference
+      - name: Compare curve work and build W6 reference
         if: matrix.revision == 'candidate'
         shell: pwsh
         run: |
@@ -148,7 +159,7 @@ jobs:
           cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --manifest-path reference-w6/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Measure W6 and W7 on the same hosted desktop
+      - name: Measure W6 and candidate on the same hosted desktop
         if: matrix.revision == 'candidate'
         shell: pwsh
         run: |
@@ -177,7 +188,7 @@ jobs:
         if: always() && matrix.revision == 'candidate'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: w7-review-${{ matrix.os }}-${{ github.sha }}
+          name: w8-review-${{ matrix.os }}-${{ github.sha }}
           path: validation-artifacts/
           if-no-files-found: warn
           retention-days: 30
