@@ -1,5 +1,16 @@
 //! Small, deterministic scroll interpolation; independent of Windows APIs.
 
+// With no new impulse, carry moves monotonically from its current value to
+// carry + remaining. If both endpoints lie strictly inside the zero-rounding
+// interval, no later step (including Fluid's final rounding) can emit a unit.
+// Keep a small margin around half-unit ties instead of relying on floating
+// point cancellation at the boundary. Do not fold remaining into carry: a
+// later impulse may arrive before the nominal curve expires.
+fn silent_tail(remaining: f64, carry: f64) -> bool {
+    const LIMIT: f64 = 0.5 - 1e-9;
+    carry.abs() < LIMIT && (carry + remaining).abs() < LIMIT
+}
+
 /// Finite Classic curve with the same initial slope as the old exponential.
 #[derive(Default)]
 pub struct ClassicTailAxis {
@@ -19,12 +30,16 @@ impl ClassicTailAxis {
         self.time_left_ms = if self.remaining == 0.0 { 0.0 } else { self.duration_ms };
     }
 
-    pub fn is_idle(&self) -> bool { self.time_left_ms <= 0.0 }
+    pub fn is_idle(&self) -> bool {
+        self.time_left_ms <= 0.0 || silent_tail(self.remaining, self.carry)
+    }
 
     pub(crate) fn remaining_distance(&self) -> f64 { self.remaining + self.carry }
 
     pub fn step(&mut self, elapsed_ms: f64, smoothing_ms: u32) -> i32 {
-        if elapsed_ms <= 0.0 || self.is_idle() { return 0; }
+        // A silent tail needs no timer, but must still age lazily when the
+        // timeline advances before adding another impulse.
+        if elapsed_ms <= 0.0 || self.time_left_ms <= 0.0 { return 0; }
         let duration = f64::from(smoothing_ms.max(1)) * 3.0;
         if duration != self.duration_ms {
             self.time_left_ms *= duration / self.duration_ms;
@@ -64,12 +79,14 @@ impl FluidAxis {
         };
     }
 
-    pub fn is_idle(&self) -> bool { self.time_left_ms <= 0.0 }
+    pub fn is_idle(&self) -> bool {
+        self.time_left_ms <= 0.0 || silent_tail(self.remaining, self.carry)
+    }
 
     pub(crate) fn remaining_distance(&self) -> f64 { self.remaining + self.carry }
 
     pub fn step(&mut self, elapsed_ms: f64) -> i32 {
-        if elapsed_ms <= 0.0 || self.is_idle() { return 0; }
+        if elapsed_ms <= 0.0 || self.time_left_ms <= 0.0 { return 0; }
         if self.remaining == 0.0 {
             let output = self.carry.round() as i32;
             self.carry -= f64::from(output);
@@ -84,7 +101,9 @@ impl FluidAxis {
         self.time_left_ms = next_time;
         let mut output = self.carry.trunc() as i32;
         self.carry -= f64::from(output);
-        if self.is_idle() {
+        // Becoming silent is not expiry: preserve the curve and fraction
+        // until their original deadline or a later impulse advances them.
+        if self.time_left_ms <= 0.0 {
             let tail = self.carry.round() as i32;
             output += tail;
             self.carry -= f64::from(tail);
@@ -134,14 +153,114 @@ mod tests {
     }
 
     #[test]
-    fn classic_tail_has_slow_starting_slope_and_finite_duration() {
+    fn classic_tail_stops_scheduling_after_its_last_possible_output() {
         let mut axis = ClassicTailAxis::default();
         axis.add(120, 100, 160);
-        assert_eq!(axis.step(12.0, 160), 9);
-        for _ in 0..38 { axis.step(12.0, 160); }
-        assert!(!axis.is_idle());
-        axis.step(12.0, 160);
+        let mut total = axis.step(12.0, 160);
+        assert_eq!(total, 9);
+        let mut ticks = 1;
+        while !axis.is_idle() && ticks < 40 {
+            total += axis.step(12.0, 160);
+            ticks += 1;
+        }
+        assert_eq!((total, ticks), (120, 34));
         assert!(axis.is_idle());
+        // Six further 12-ms steps to the nominal 480-ms deadline have no
+        // output. The optimization skips their scheduling, not their data.
+        assert!(axis.time_left_ms > 0.0);
+        assert_eq!(axis.step(72.0, 160), 0);
+        assert_eq!(axis.time_left_ms, 0.0);
+    }
+
+    #[test]
+    fn zero_steps_and_half_unit_ties_must_not_end_a_curve_early() {
+        for delta in [1, -1] {
+            let mut classic = ClassicTailAxis::default();
+            let mut fluid = FluidAxis::default();
+            classic.add(delta, 50, 160);
+            fluid.add(delta, 50, 160);
+            assert!(!classic.is_idle());
+            assert!(!fluid.is_idle());
+            assert_eq!(classic.step(12.0, 160), 0);
+            assert_eq!(fluid.step(12.0), 0);
+            assert!(!classic.is_idle());
+            assert!(!fluid.is_idle());
+            // Both profiles still owe a final rounded unit after the zero.
+            assert_eq!(classic.step(1000.0, 160), delta);
+            assert_eq!(fluid.step(1000.0), delta);
+            assert!(classic.is_idle());
+            assert!(fluid.is_idle());
+        }
+    }
+
+    #[test]
+    fn classic_silent_tail_ages_before_a_later_impulse() {
+        for sign in [1, -1] {
+            for gap in [0.0, 6.0, 12.0, 47.0, 1000.0] {
+                for delta in [120, -120, 1, -1] {
+                    for speed in [50, 103, 200] {
+                        let mut lazy = ClassicTailAxis::default();
+                        let mut stepped = ClassicTailAxis::default();
+                        for axis in [&mut lazy, &mut stepped] {
+                            axis.add(sign * 120, 100, 160);
+                            for _ in 0..34 { axis.step(12.0, 160); }
+                            assert!(axis.is_idle());
+                            assert!(axis.time_left_ms > 0.0);
+                        }
+                        assert_eq!(lazy.step(gap, 160), 0);
+                        let mut left = gap;
+                        while left > 0.0 {
+                            let elapsed = left.min(12.0);
+                            assert_eq!(stepped.step(elapsed, 160), 0);
+                            left -= elapsed;
+                        }
+                        lazy.add(delta, speed, 160);
+                        stepped.add(delta, speed, 160);
+                        // Compare lazy ageing with uninterrupted ticks, even
+                        // when the next input precedes the old curve's end.
+                        for elapsed in [1.0, 6.0, 12.0, 17.0, 2000.0] {
+                            assert_eq!(lazy.step(elapsed, 160), stepped.step(elapsed, 160));
+                            assert!((lazy.remaining_distance() - stepped.remaining_distance()).abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fluid_silent_fraction_ages_before_a_later_impulse() {
+        for sign in [1, -1] {
+            for gap in [0.0, 6.0, 12.0, 47.0, 1000.0] {
+                for delta in [120, -120, 1, -1] {
+                    for speed in [50, 103, 200] {
+                        let mut lazy = FluidAxis::default();
+                        let mut stepped = FluidAxis::default();
+                        for axis in [&mut lazy, &mut stepped] {
+                            axis.add(sign * 120, 101, 160);
+                            let sum: i32 = (0..12).map(|_| axis.step(12.0)).sum();
+                            assert_eq!(sum, sign * 121);
+                            assert!(axis.is_idle());
+                            assert!(axis.time_left_ms > 0.0);
+                            assert!((axis.remaining_distance() - f64::from(sign) * 0.2).abs() < 1e-9);
+                        }
+                        assert_eq!(lazy.step(gap), 0);
+                        let mut left = gap;
+                        while left > 0.0 {
+                            let elapsed = left.min(12.0);
+                            assert_eq!(stepped.step(elapsed), 0);
+                            left -= elapsed;
+                        }
+                        lazy.add(delta, speed, 160);
+                        stepped.add(delta, speed, 160);
+                        for elapsed in [1.0, 6.0, 12.0, 17.0, 2000.0] {
+                            assert_eq!(lazy.step(elapsed), stepped.step(elapsed));
+                            assert!((lazy.remaining_distance() - stepped.remaining_distance()).abs() < 1e-9);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

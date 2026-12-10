@@ -98,7 +98,7 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_MESSAGE;
     data.hIcon = icon;
-    let text = wide(if active { "Clean Scroll 0.26 - Smoothing on" } else { "Clean Scroll 0.26 - Smoothing off" });
+    let text = wide(if active { "Clean Scroll 0.26 - Smoothing enabled" } else { "Clean Scroll 0.26 - Smoothing disabled" });
     let n = text.len().min(data.szTip.len());
     data.szTip[..n].copy_from_slice(&text[..n]);
     Shell_NotifyIconW(action, &data) != 0
@@ -152,9 +152,10 @@ unsafe fn show_menu(hwnd: HWND, active: bool, fine: bool, fluid: bool, speed: u3
     item(menu, SPEED_100, "Speed 100%", speed == 100);
     item(menu, SPEED_150, "Speed 150%", speed == 150);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    item(menu, SMOOTH_80, "Smoothing 80 ms", smoothing == 80);
-    item(menu, SMOOTH_160, "Smoothing 160 ms", smoothing == 160);
-    item(menu, SMOOTH_240, "Smoothing 240 ms", smoothing == 240);
+    let duration_factor = if fluid { 1 } else { 3 };
+    for (id, value) in [(SMOOTH_80, 80), (SMOOTH_160, 160), (SMOOTH_240, 240)] {
+        item(menu, id, &format!("Smoothing {value} ms (tail up to {} ms)", value * duration_factor), smoothing == value);
+    }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     match autostart::status() {
         Ok(autostart::Status::Absent) => item(menu, AUTOSTART, "Start at sign-in", false),
@@ -287,16 +288,15 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             if app.settings_dirty { save_settings(hwnd, app); }
         }
         Event::Monitor => {
-            if app.hook.as_ref().is_some_and(|hook| !hook.is_active()) {
-                let failed = app.hook.as_ref().is_some_and(WheelHook::send_failed);
-                let wake_failed = app.hook.as_ref().is_some_and(WheelHook::wake_failed);
-                let distance_failed = app.hook.as_ref().is_some_and(WheelHook::distance_failed);
+            // The local worker state can reveal failures. It cannot prove
+            // that Windows has not silently removed a timed-out hook.
+            if let Some(message) = app.hook.as_ref().and_then(WheelHook::failure_message) {
                 app.hook.take();
                 KillTimer(hwnd, 1);
                 save_settings(hwnd, app);
                 tray(hwnd, NIM_MODIFY, false, app.icon);
                 refresh_ui(app);
-                error(hwnd, if distance_failed { "Scroll distance accounting failed. Smoothing is off; pending motion was cancelled." } else if wake_failed { "Could not wake the scroll worker. Smoothing is off; pending motion was cancelled." } else if failed { "Windows rejected all or part of a scroll batch. Smoothing is off; pending motion was cancelled." } else { "The mouse hook stopped. Smoothing is off." });
+                error(hwnd, &format!("{message}\n\nSmoothing is disabled. Pending motion will not be replayed. You can try enabling smoothing again."));
             }
         }
     }

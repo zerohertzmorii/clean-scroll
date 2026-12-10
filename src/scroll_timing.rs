@@ -244,6 +244,56 @@ mod tests {
     }
 
     #[test]
+    fn dormant_classic_tail_uses_last_observed_duration_and_keeps_distance() {
+        let t = Instant::now();
+        let initial = Options { speed: 100, smoothing: 80 };
+        let changed = Options { speed: 50, smoothing: 40 };
+        let mut dormant = Timeline::new(false);
+        let mut polled = Timeline::new(false);
+        for timeline in [&mut dormant, &mut polled] {
+            let first = Impulse { at: t, horizontal: false, delta: 120, options: initial };
+            assert_eq!(timeline.frame(&[first], t, initial), (0, 0));
+            let total: i32 = (1..=17).map(|tick| {
+                timeline.frame(&[], t + Duration::from_millis(tick * 12), initial).0
+            }).sum();
+            assert_eq!(total, 120);
+            assert!(!timeline.has_work());
+        }
+        // The dormant worker no longer polls sliders every 12 ms. Retain
+        // the last observed duration while ageing its subunit tail. A worker
+        // that continued polling would observe the new duration at 216 ms.
+        assert_eq!(polled.frame(&[], t + Duration::from_millis(216), changed), (0, 0));
+        let at = t + Duration::from_millis(228);
+        let next = Impulse { at, horizontal: false, delta: 120, options: changed };
+        for timeline in [&mut dormant, &mut polled] {
+            assert_eq!(timeline.frame(&[next], at, changed), (0, 0));
+        }
+        let mut totals = (120, 120);
+        for ms in [240, 252, 264, 276] {
+            let at = t + Duration::from_millis(ms);
+            let a = dormant.frame(&[], at, changed).0;
+            let b = polled.frame(&[], at, changed).0;
+            assert_eq!(a, b);
+            totals.0 += a;
+            totals.1 += b;
+        }
+        let at = t + Duration::from_millis(288);
+        let a = dormant.frame(&[], at, changed).0;
+        let b = polled.frame(&[], at, changed).0;
+        // This is an intentional sampling boundary, not a parity claim:
+        // a retained subunit can shift one integer unit to a later batch.
+        assert_eq!((a, b), (5, 6));
+        totals.0 += a + dormant.frame(&[], t + Duration::from_secs(1), changed).0;
+        totals.1 += b + polled.frame(&[], t + Duration::from_secs(1), changed).0;
+        assert_eq!(totals, (180, 180));
+        for timeline in [&dormant, &polled] {
+            assert!(!timeline.has_work());
+            let (v, h) = timeline.remaining();
+            assert!(v.abs() < 1e-9 && h.abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn options_round_trip_and_clamp() {
         let options = Options { speed: 173, smoothing: 241 };
         assert_eq!(Options::unpack(options.packed()), options);

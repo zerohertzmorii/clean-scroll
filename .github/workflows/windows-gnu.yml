@@ -67,11 +67,13 @@ jobs:
       - name: Build release executable
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe'
-          Get-Item $exe | Select-Object Name,Length
-          Get-FileHash -Algorithm SHA256 $exe
+          $size = (Get-Item $exe).Length
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash
+          "Release executable: bytes=$size SHA256=$hash"
 
       - name: Compile candidate installer
         if: matrix.revision == 'candidate'
@@ -88,8 +90,9 @@ jobs:
           & $iscc "/O$out" '/FClean-Scroll-Candidate-Setup' 'installer/setup.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setup = Join-Path $out 'Clean-Scroll-Candidate-Setup.exe'
-          Get-Item $setup | Select-Object Name,Length
-          Get-FileHash -Algorithm SHA256 $setup
+          $size = (Get-Item $setup).Length
+          $hash = (Get-FileHash -Algorithm SHA256 $setup).Hash
+          "Installer: bytes=$size SHA256=$hash"
           "CANDIDATE_SETUP=$setup" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Smoke test installation and autostart cleanup
@@ -97,3 +100,77 @@ jobs:
         shell: pwsh
         run: |
           ./installer/smoke-test.ps1 -Setup $env:CANDIDATE_SETUP
+
+      - name: Test resource collector
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: ./scripts/test-measure-resources.ps1
+
+      - name: Test resource collector on Windows PowerShell 5.1
+        if: matrix.revision == 'candidate'
+        shell: powershell
+        run: ./scripts/test-measure-resources.ps1
+
+      - name: Run isolated hook lifecycle tests
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or ![Environment]::UserInteractive) {
+            throw 'These tests require the isolated hosted runner desktop.'
+          }
+          # This explicitly selected suite only starts/stops the hook and
+          # observes idle iterations. It does not prove physical mouse capture.
+          cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu wheel_hook::tests::live_ -- --ignored --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Checkout pinned W5 comparison
+        if: matrix.revision == 'candidate'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 2b23e4893fdebec9e9071ef2c76b4c4675f2a62f
+          path: reference-w5
+          persist-credentials: false
+
+      - name: Compare curve work and build W5 reference
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/compare-curves.ps1 -ReferenceRoot reference-w5 -OutputDirectory validation-artifacts
+          cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --manifest-path reference-w5/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Measure W5 and W6 on the same hosted desktop
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          ./scripts/measure-ci-idle.ps1 -ReferenceExe 'reference-w5/target/x86_64-pc-windows-gnu/release/clean-scroll.exe' -CandidateExe 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe' -OutputDirectory validation-artifacts/idle
+
+      - name: Prepare review artifacts and identity
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe' 'validation-artifacts/Clean-Scroll-Candidate.exe'
+          Copy-Item 'reference-w5/target/x86_64-pc-windows-gnu/release/clean-scroll.exe' 'validation-artifacts/Clean-Scroll-W5-Reference.exe'
+          Copy-Item $env:CANDIDATE_SETUP 'validation-artifacts/Clean-Scroll-Candidate-Setup.exe'
+          $items = @(Get-ChildItem validation-artifacts -Filter *.exe | ForEach-Object {
+            [ordered]@{ name = $_.Name; bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+          })
+          [ordered]@{
+            candidate_commit = '${{ github.sha }}'; reference_commit = '2b23e4893fdebec9e9071ef2c76b4c4675f2a62f'
+            runner = '${{ matrix.os }}'; image_os = $env:ImageOS; image_version = $env:ImageVersion
+            rust = '1.100.0-x86_64-pc-windows-gnu'; artifacts = $items
+            release_status = 'development candidate; Windows client acceptance pending'
+          } | ConvertTo-Json -Depth 5 | Set-Content validation-artifacts/identity.json -Encoding utf8
+          Get-Content validation-artifacts/identity.json
+
+      - name: Save review artifacts and raw measurements
+        if: always() && matrix.revision == 'candidate'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: w6-review-${{ matrix.os }}-${{ github.sha }}
+          path: validation-artifacts/
+          if-no-files-found: warn
+          retention-days: 30

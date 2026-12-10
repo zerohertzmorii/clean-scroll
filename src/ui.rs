@@ -17,20 +17,20 @@ pub const UI_REFRESH: u32 = WM_APP + 3;
 pub const UI_VALUE: u32 = WM_APP + 4;
 pub const SLIDER_SPEED: u32 = 210;
 pub const SLIDER_SMOOTH: u32 = 211;
-const ANIMATION: usize = 19;
 const TBM_GETPOS: u32 = WM_USER;
 const CLASS_NAME: &str = "CleanScrollSettings01";
 const SIGNAL_RECT: RECT = RECT { left: 220, top: 40, right: 355, bottom: 60 };
 const SPEED_VALUE_RECT: RECT = RECT { left: 270, top: 128, right: 340, bottom: 148 };
 const SMOOTH_VALUE_RECT: RECT = RECT { left: 270, top: 192, right: 340, bottom: 212 };
+const PROFILE_DETAIL_RECT: RECT = RECT { left: 18, top: 246, right: 342, bottom: 267 };
 
 // Views are UI-thread-owned. Each callback holds a strong reference, so a
 // nested WM_NCDESTROY cannot free state or drawing resources still in use.
 struct View {
     owner: HWND,
-    frame: Cell<u32>,
     speed: Cell<u32>,
     smoothing: Cell<u32>,
+    fluid: Cell<bool>,
     active: Cell<bool>,
     background: Cell<HBRUSH>,
     heading: Cell<HFONT>,
@@ -125,13 +125,9 @@ fn signal_only(dirty: &RECT) -> bool {
         && dirty.right > dirty.left && dirty.bottom > dirty.top
 }
 
-unsafe fn draw_signal(hdc: HDC, frame: u32, active: bool) {
-    let signal = match (active, frame % 2) {
-        (true, 0) => "[ SCROLL: ON _ ]",
-        (true, _) => "[ SCROLL: ON   ]",
-        (false, 0) => "[ SCROLL: OFF _ ]",
-        (false, _) => "[ SCROLL: OFF   ]",
-    };
+unsafe fn draw_signal(hdc: HDC, active: bool) {
+    // This is the requested enabled state, not a hook-health probe.
+    let signal = if active { "[ ENABLED ]" } else { "[ DISABLED ]" };
     text(hdc, signal, 222, 40, 0x00df42f0);
 }
 
@@ -144,7 +140,7 @@ unsafe fn paint(hwnd: HWND, view: &View) {
         else { FillRect(hdc, &SIGNAL_RECT, view.background.get()); }
         SetBkMode(hdc, TRANSPARENT as i32);
         SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
-        draw_signal(hdc, view.frame.get(), view.active.get());
+        draw_signal(hdc, view.active.get());
         EndPaint(hwnd, &ps);
         return;
     }
@@ -162,11 +158,14 @@ unsafe fn paint(hwnd: HWND, view: &View) {
     text(hdc, "CLEAN SCROLL", 72, 13, 0x00faf6f2);
     if !view.heading.get().is_null() { SelectObject(hdc, old_font); }
     text(hdc, "MOTION SYSTEM  /  0.26", 72, 40, 0x00d1c095);
-    draw_signal(hdc, view.frame.get(), view.active.get());
+    draw_signal(hdc, view.active.get());
     text(hdc, "01  /  SPEED", 20, 131, 0x00e2d43c);
     text(hdc, "02  /  SMOOTHING", 20, 195, 0x00e2d43c);
     text(hdc, &format!("{} %", view.speed.get()), 281, 131, 0x00f7e400);
     text(hdc, &format!("{} ms", view.smoothing.get()), 281, 195, 0x00f7e400);
+    let profile = if view.fluid.get() { "Fluid" } else { "Classic" };
+    let duration = view.smoothing.get() * if view.fluid.get() { 1 } else { 3 };
+    text(hdc, &format!("{profile} tail: up to {duration} ms"), 20, 248, 0x00d1c095);
     EndPaint(hwnd, &ps);
 }
 
@@ -249,7 +248,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             button(hwnd, "Start at sign-in", AUTOSTART, 20, 309, 226, 31);
             button(hwnd, "Exit", QUIT, 254, 309, 86, 31);
             button(hwnd, "Profile: Classic", PROFILE, 20, 348, 320, 28);
-            SetTimer(hwnd, ANIMATION, 500, None);
             return 0;
         }
         WM_PAINT => { if let Some(view) = view.as_ref() { paint(hwnd, view); return 0; } }
@@ -271,13 +269,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             }
         }
-        WM_TIMER if wp == ANIMATION => {
-            if let Some(view) = view.as_ref() {
-                view.frame.set((view.frame.get() + 1) % 32);
-                InvalidateRect(hwnd, &SIGNAL_RECT, 0);
-            }
-            return 0;
-        }
         WM_HSCROLL if lp != 0 => {
             let Some(view) = view.as_ref() else { return 0; };
             let control = lp as HWND;
@@ -290,6 +281,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         else { view.smoothing.set(value as u32); }
                         let label = if id == SLIDER_SPEED { &SPEED_VALUE_RECT } else { &SMOOTH_VALUE_RECT };
                         InvalidateRect(hwnd, label, 0);
+                        if id == SLIDER_SMOOTH { InvalidateRect(hwnd, &PROFILE_DETAIL_RECT, 0); }
                     } else {
                         // Keep the displayed value in sync if the update could not be queued.
                         SendMessageW(control, TBM_SETPOS, 1, previous as isize);
@@ -340,8 +332,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if let Some(view) = view.as_ref() {
                 view.speed.set(speed);
                 view.smoothing.set(smoothing);
+                view.fluid.set(fluid);
                 InvalidateRect(hwnd, &SPEED_VALUE_RECT, 0);
                 InvalidateRect(hwnd, &SMOOTH_VALUE_RECT, 0);
+                InvalidateRect(hwnd, &PROFILE_DETAIL_RECT, 0);
             }
             for (id, value) in [(SLIDER_SPEED, speed), (SLIDER_SMOOTH, smoothing)] {
                 let control = GetDlgItem(hwnd, id as i32);
@@ -355,7 +349,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_CLOSE => { DestroyWindow(hwnd); return 0; }
         WM_NCDESTROY => {
             let removed = remove_view(hwnd);
-            KillTimer(hwnd, ANIMATION);
             // The local callback reference (and any outer callback reference)
             // keeps GDI objects alive until the last user has returned.
             drop(removed);
@@ -382,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_fast_path_only_for_signal_area() {
+    fn status_fast_path_only_for_signal_area() {
         assert!(signal_only(&SIGNAL_RECT));
         assert!(signal_only(&RECT { left: 230, top: 42, right: 300, bottom: 55 }));
         assert!(!signal_only(&RECT { left: 20, top: 14, right: 355, bottom: 64 }));
@@ -409,7 +402,7 @@ pub unsafe fn open(owner: HWND) -> Result<HWND, &'static str> {
     let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class_name.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() };
     if RegisterClassW(&class) == 0 && GetLastError() != 1410 { return Err("Could not register the settings window class."); }
     let view = Rc::new(View {
-        owner, frame: Cell::new(0), speed: Cell::new(100), smoothing: Cell::new(160),
+        owner, speed: Cell::new(100), smoothing: Cell::new(160), fluid: Cell::new(false),
         active: Cell::new(false), background: Cell::new(null_mut()), heading: Cell::new(null_mut()),
     });
     PENDING_VIEW.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&view)));

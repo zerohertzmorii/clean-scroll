@@ -1,15 +1,24 @@
 # Clean Scroll
 
-Mouse wheel smoothing for Windows 10 x64.
+Mouse wheel smoothing targeting Windows 10 and Windows 11 x64.
+The `v0.27-windows` branch is a development candidate; client acceptance is pending.
 
 A low-level mouse hook captures wheel events and re-sends them as a short series
 of smaller steps, so scrolling keeps moving briefly after the wheel stops.
 
 Two profiles:
 
-- **Classic** - short cubic ease-out tail, about three times the smoothing
-  duration.
-- **Fluid** - spring-like movement that can reverse direction mid-flight.
+- **Classic** - cubic ease-out with a nominal tail of three times the smoothing
+  setting (160 ms means up to 480 ms for an isolated impulse).
+- **Fluid** - experimental cubic ease-out with a nominal tail equal to the
+  setting (160 ms means up to 160 ms). This is not a spring simulation.
+
+New impulses restart the remaining curve. A direction reversal combines with
+remaining movement. Whole-number output can finish before the nominal tail;
+fractional movement is retained for later input. The worker sleeps when that
+remainder cannot produce another whole wheel unit. A duration change during
+that dormant period is observed at the next processing boundary; subsequent
+rounding can land in a different batch without changing the accounted distance.
 
 Settings are stored per user under `HKCU\Software\CleanScroll`.
 
@@ -22,13 +31,15 @@ launch.
 
 ## Build
 
-Requires Rust stable for `x86_64-pc-windows-gnu` and a MinGW-w64 toolchain
+Validated with Rust `1.100.0-x86_64-pc-windows-gnu` and a MinGW-w64 toolchain
 (`gcc`, `dlltool`, `windres`). If `windres` is not in `PATH`, point the
 `WINDRES` environment variable at it. The build is set up for the GNU
-toolchain; an MSVC build is untested.
+toolchain; an MSVC build and an older minimum Rust version have not been verified.
 
 ```
-cargo build --release
+rustup toolchain install 1.100.0-x86_64-pc-windows-gnu --profile minimal
+cargo +1.100.0-x86_64-pc-windows-gnu test --locked --target x86_64-pc-windows-gnu
+cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu
 ```
 
 ## Usage
@@ -41,6 +52,8 @@ cargo build --release
   default 0.26 installation can be repaired after explicit confirmation;
   other paths or unrecognized values are left unchanged. To switch from a
   still-installed older version, disable autostart in that version first.
+  Commands longer than the Windows Run limit of 260 UTF-16 code units,
+  including quotes, are refused before changing the registry.
 - Exit all running Clean Scroll versions before installing or uninstalling.
   The candidate uninstaller removes only its own matching autostart value
   when the installed executable is available. It keeps shared settings and
@@ -49,7 +62,7 @@ cargo build --release
 
 ## Limitations
 
-- Windows 11 client acceptance is still pending. Server CI is not client testing.
+- Windows 10/11 client acceptance is still pending. Server CI is not client testing.
 - Touchpads, Firefox and elevated windows are not fully tested. Some
   applications collect small wheel deltas, and elevated windows may reject
   synthetic input.
@@ -64,4 +77,19 @@ cargo build --release
   frames and insertion failures also discard pending motion rather than replay it.
 - The hook is global and the executable is not signed.
 - Windows can remove a low-level hook without a reliable notification. If
-  smoothing stops, toggle it off and on again.
+  smoothing stops, toggle it off and on again. The enabled indicator describes
+  local state; it is not proof of hook registration. Detected worker, wait,
+  output and accounting failures disable smoothing and report their cause.
+
+## Validation and resource measurements
+
+The candidate workflow builds and tests on Windows Server 2022 and 2025,
+compiles and smoke-tests the installer, and explicitly runs the three isolated
+hook lifecycle/idle tests on the hosted desktop. Those tests do not generate or
+verify physical mouse input. W6 compares model frame counts and collects short
+W5/candidate process-resource samples on the same runner, retaining raw data
+and exact binary hashes in Actions artifacts. They are review builds, not a
+published release or proof of a client performance improvement.
+
+See [implementation and validation](docs/v0.27-validation.md) and
+[Windows client acceptance and measurement procedure](docs/windows-client-acceptance.md).

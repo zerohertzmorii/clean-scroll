@@ -42,6 +42,7 @@ static HOOK_THREAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SEND_FAILED: AtomicBool = AtomicBool::new(false);
 static WAKE_FAILED: AtomicBool = AtomicBool::new(false);
 static DISTANCE_FAILED: AtomicBool = AtomicBool::new(false);
+static HOOK_WAIT_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static HOOK_REMOVED: AtomicBool = AtomicBool::new(false);
 static PENDING: ContextQueue = ContextQueue::new();
@@ -58,6 +59,42 @@ pub struct WheelHook {
     animation_thread: Option<JoinHandle<()>>,
     wake_event: Arc<WakeEvent>,
     hook_stop: Arc<AtomicBool>,
+}
+
+// This is local process health, not proof that Windows still has the hook
+// registered. A low-level hook can be removed silently after a timeout.
+#[derive(Default)]
+struct Health {
+    active: bool,
+    hook_running: bool,
+    worker_finished: bool,
+    hook_finished: bool,
+    send_failed: bool,
+    wake_failed: bool,
+    distance_failed: bool,
+    hook_wait_failed: bool,
+}
+
+impl Health {
+    fn failure_message(&self) -> Option<&'static str> {
+        if self.distance_failed {
+            Some("Scroll distance accounting failed.")
+        } else if self.send_failed {
+            Some("Windows rejected all or part of a scroll batch. A partial batch cannot be retried safely.")
+        } else if self.wake_failed {
+            Some("The scroll worker could not signal or wait for work.")
+        } else if self.hook_wait_failed {
+            Some("The mouse hook's Windows message wait failed.")
+        } else if self.worker_finished {
+            Some("The scroll worker stopped unexpectedly.")
+        } else if self.hook_finished || !self.hook_running {
+            Some("The mouse hook thread stopped unexpectedly.")
+        } else if !self.active {
+            Some("Scroll processing stopped unexpectedly.")
+        } else {
+            None
+        }
+    }
 }
 
 fn os_error(context: &str, error: &std::io::Error) -> String {
@@ -81,6 +118,7 @@ impl WheelHook {
         SEND_FAILED.store(false, Ordering::Release);
         WAKE_FAILED.store(false, Ordering::Release);
         DISTANCE_FAILED.store(false, Ordering::Release);
+        HOOK_WAIT_FAILED.store(false, Ordering::Release);
         #[cfg(test)]
         HOOK_REMOVED.store(false, Ordering::Release);
         PENDING.reset();
@@ -125,7 +163,9 @@ impl WheelHook {
                 if ready_tx.send(Ok(thread_id)).is_err() {
                     return;
                 }
-                hook_message_loop(&thread_stop);
+                if hook_message_loop(&thread_stop).is_err() {
+                    HOOK_WAIT_FAILED.store(true, Ordering::Release);
+                }
             }) {
             Ok(thread) => thread,
             Err(err) => {
@@ -204,20 +244,22 @@ impl WheelHook {
         PASS_SMALL_DELTAS.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub fn is_active(&self) -> bool {
-        ACTIVE.load(Ordering::Acquire) && HOOK_RUNNING.load(Ordering::Acquire)
+        self.failure_message().is_none()
     }
 
-    pub fn send_failed(&self) -> bool {
-        SEND_FAILED.load(Ordering::Acquire)
-    }
-
-    pub fn wake_failed(&self) -> bool {
-        WAKE_FAILED.load(Ordering::Acquire)
-    }
-
-    pub fn distance_failed(&self) -> bool {
-        DISTANCE_FAILED.load(Ordering::Acquire)
+    pub fn failure_message(&self) -> Option<&'static str> {
+        Health {
+            active: ACTIVE.load(Ordering::Acquire),
+            hook_running: HOOK_RUNNING.load(Ordering::Acquire),
+            worker_finished: self.animation_thread.as_ref().is_some_and(JoinHandle::is_finished),
+            hook_finished: self.hook_thread.as_ref().is_some_and(JoinHandle::is_finished),
+            send_failed: SEND_FAILED.load(Ordering::Acquire),
+            wake_failed: WAKE_FAILED.load(Ordering::Acquire),
+            distance_failed: DISTANCE_FAILED.load(Ordering::Acquire),
+            hook_wait_failed: HOOK_WAIT_FAILED.load(Ordering::Acquire),
+        }.failure_message()
     }
 }
 
@@ -443,16 +485,17 @@ fn mark_wake_failure(active: &AtomicBool, failed: &AtomicBool) {
     active.store(false, Ordering::Release);
 }
 
-fn hook_message_loop(stop: &AtomicBool) {
+fn hook_message_loop(stop: &AtomicBool) -> Result<(), ()> {
     let mut message = MSG::default();
     'hook: while !stop.load(Ordering::Acquire) {
         let result = unsafe { MsgWaitForMultipleObjectsEx(0, std::ptr::null(), SAFETY_WAIT_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
-        if result == WAIT_FAILED { break; }
+        if result == WAIT_FAILED { return Err(()); }
         while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
             if message.message == WM_QUIT || stop.load(Ordering::Acquire) { break 'hook; }
             unsafe { TranslateMessage(&message); DispatchMessageW(&message); }
         }
     }
+    Ok(())
 }
 
 fn signal_accepted(accepted: bool, active: &AtomicBool, failed: &AtomicBool, signal: impl FnOnce() -> bool) -> bool {
@@ -685,6 +728,31 @@ mod tests {
     }
 
     #[test]
+    fn finished_worker_is_reported_even_if_local_flags_remain_enabled() {
+        let mut health = super::Health { active: true, hook_running: true, ..Default::default() };
+        assert_eq!(health.failure_message(), None);
+        health.worker_finished = true;
+        assert_eq!(health.failure_message(), Some("The scroll worker stopped unexpectedly."));
+        health.worker_finished = false;
+        health.hook_finished = true;
+        assert_eq!(health.failure_message(), Some("The mouse hook thread stopped unexpectedly."));
+    }
+
+    #[test]
+    fn concrete_failure_survives_thread_shutdown_in_status() {
+        let mut health = super::Health { send_failed: true, worker_finished: true, hook_finished: true, ..Default::default() };
+        assert!(health.failure_message().unwrap().contains("partial batch"));
+        health.send_failed = false;
+        health.wake_failed = true;
+        assert!(health.failure_message().unwrap().contains("signal or wait"));
+        health.wake_failed = false;
+        health.hook_wait_failed = true;
+        assert!(health.failure_message().unwrap().contains("message wait failed"));
+        health.distance_failed = true;
+        assert_eq!(health.failure_message(), Some("Scroll distance accounting failed."));
+    }
+
+    #[test]
     fn partial_send_is_never_treated_as_complete_or_retried() {
         use super::{classify_send_result, SendResult};
         assert_eq!(classify_send_result(2, 2), SendResult::All);
@@ -752,7 +820,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            hook_message_loop(&worker_stop);
+            hook_message_loop(&worker_stop).expect("message wait");
             done_tx.send(()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();

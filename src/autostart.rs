@@ -9,6 +9,9 @@ use windows_sys::Win32::System::Registry::*;
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const NAME: &str = "CleanScroll";
 const MAX_BYTES: u32 = 65_536;
+// Run commands are limited to 260 characters, including quotes but not NUL.
+// Count UTF-16 code units conservatively for the Windows API.
+const MAX_RUN_COMMAND: usize = 260;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status { Absent, Current, StaleKnown, Foreign }
@@ -112,6 +115,11 @@ pub fn status() -> Result<Status, String> {
 }
 
 fn change(path: &str, name: &str, target: &Target, action: Change) -> Result<(), String> {
+    if matches!(action, Change::Enable | Change::Repair)
+        && target.current.len().saturating_sub(1) > MAX_RUN_COMMAND
+    {
+        return Err("The quoted executable path exceeds the 260-character autostart limit. Move Clean Scroll to a shorter path before enabling autostart.".into());
+    }
     let create = matches!(action, Change::Enable);
     let Some(key) = open(path, KEY_QUERY_VALUE | KEY_SET_VALUE, create)? else {
         return if matches!(action, Change::Repair) {
@@ -213,6 +221,39 @@ mod tests {
         change(&k.0, NAME, &t, Change::Disable).unwrap();
         assert_eq!(k.read(&t), Status::Absent);
         assert!(open(&k.0, KEY_QUERY_VALUE, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn run_command_limit_counts_quotes_and_preserves_existing_entries() {
+        let k = TestKey::new();
+        let limit = Target { current: quoted(Path::new(&"x".repeat(MAX_RUN_COMMAND - 2))), legacy: None };
+        assert_eq!(limit.current.len(), MAX_RUN_COMMAND + 1);
+        change(&k.0, NAME, &limit, Change::Enable).unwrap();
+        assert_eq!(k.read(&limit), Status::Current);
+        change(&k.0, NAME, &limit, Change::Disable).unwrap();
+
+        let missing = TestKey::new();
+        let too_long = Target { current: quoted(Path::new(&"x".repeat(MAX_RUN_COMMAND - 1))), legacy: None };
+        assert!(change(&missing.0, NAME, &too_long, Change::Enable).is_err());
+        assert!(open(&missing.0, KEY_QUERY_VALUE, false).unwrap().is_none());
+        k.put(REG_SZ, &limit.current);
+        assert!(change(&k.0, NAME, &too_long, Change::Repair).is_err());
+        assert_eq!(k.read(&limit), Status::Current);
+
+        // A pre-existing own overlong value must still be removable.
+        k.put(REG_SZ, &too_long.current);
+        change(&k.0, NAME, &too_long, Change::Cleanup).unwrap();
+        assert_eq!(k.read(&too_long), Status::Absent);
+    }
+
+    #[test]
+    fn unicode_and_spaces_round_trip_in_quoted_autostart() {
+        let k = TestKey::new();
+        let t = Target { current: quoted(Path::new(r"C:\Benutzer\Müller\滚动 🖱\Clean Scroll.exe")), legacy: None };
+        change(&k.0, NAME, &t, Change::Enable).unwrap();
+        assert_eq!(k.read(&t), Status::Current);
+        change(&k.0, NAME, &t, Change::Disable).unwrap();
+        assert_eq!(k.read(&t), Status::Absent);
     }
 
     #[test]
