@@ -225,11 +225,11 @@ mod tests {
         for (kind, data) in [
             (REG_SZ, foreign.as_slice()),
             (REG_EXPAND_SZ, t.current.as_slice()),
-            (REG_SZ, &t.current[..t.current.len()-1]),
+            (REG_BINARY, t.current.as_slice()),
             (REG_SZ, with_args.as_slice()),
         ] {
             k.put(kind, data);
-            assert_eq!(k.read(&t), Status::Foreign);
+            assert_eq!(k.read(&t), Status::Foreign, "registry kind={kind}, data={data:?}");
             for action in [Change::Enable, Change::Disable, Change::Repair] {
                 assert!(change(&k.0, NAME, &t, action).is_err());
             }
@@ -241,8 +241,27 @@ mod tests {
             let mut len = (actual.len() * 2) as u32;
             assert_eq!(unsafe { RegQueryValueExW(key.0, wide(NAME).as_ptr(), null(), &mut actual_kind, actual.as_mut_ptr().cast(), &mut len) }, ERROR_SUCCESS);
             assert_eq!(actual_kind, kind);
+            assert_eq!(len as usize, data.len() * 2);
             assert_eq!(actual, data);
         }
+    }
+
+    #[test]
+    fn raw_malformed_strings_do_not_match_owned_command() {
+        // RegSetValueExW requires a NUL-terminated input and its byte length
+        // including that NUL. Some implementations normalize a missing
+        // terminator. Test the classifier directly instead of depending on
+        // an invalid setter call to manufacture malformed registry data.
+        let t = target();
+        assert_eq!(t.classify(&t.current), Status::Current);
+        assert_eq!(t.classify(&t.current[..t.current.len()-1]), Status::Foreign);
+        assert_eq!(t.classify(&[]), Status::Foreign);
+        let mut extra_nul = t.current.clone();
+        extra_nul.push(0);
+        assert_eq!(t.classify(&extra_nul), Status::Foreign);
+        let mut embedded = t.current.clone();
+        embedded[3] = 0;
+        assert_eq!(t.classify(&embedded), Status::Foreign);
     }
 
     #[test]
