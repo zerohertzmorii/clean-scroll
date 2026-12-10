@@ -5,6 +5,7 @@ mod autostart;
 mod preferences;
 mod smoothing;
 mod scroll_context;
+mod scroll_timing;
 mod ui;
 mod wheel_hook;
 

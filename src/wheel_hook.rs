@@ -26,10 +26,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     HHOOK, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_MOUSE_LL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_USER,
 };
 
-use crate::smoothing::{ClassicTailAxis, FluidAxis};
-
-use crate::scroll_context::{Batch, Context, ContextQueue, Token};
-const ANIMATION_INTERVAL_MS: u32 = 12;
+use crate::scroll_context::{Context, ContextQueue, Token, MAX_EVENTS};
+use crate::scroll_timing::{Cadence, Options, Timeline};
+#[cfg(test)]
+use crate::scroll_timing::Axis;
 // Fallback bound for a lost wake or quit signal, so a failed SetEvent or
 // PostThreadMessageW cannot block shutdown forever. Longer than strictly
 // needed on purpose: every idle poll costs a timer wakeup. A normal shutdown
@@ -43,8 +43,7 @@ static WAKE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static HOOK_REMOVED: AtomicBool = AtomicBool::new(false);
 static PENDING: ContextQueue = ContextQueue::new();
-static SPEED_PERCENT: AtomicU32 = AtomicU32::new(100);
-static SMOOTHING_MS: AtomicU32 = AtomicU32::new(160);
+static OPTIONS: AtomicU32 = AtomicU32::new((160 << 16) | 100);
 static WAKE_HANDLE: AtomicIsize = AtomicIsize::new(0);
 static PASS_SMALL_DELTAS: AtomicBool = AtomicBool::new(true);
 #[cfg(test)]
@@ -195,8 +194,7 @@ impl WheelHook {
     }
 
     pub fn set_options(speed_percent: u32, smoothing_ms: u32) {
-        SPEED_PERCENT.store(speed_percent.clamp(50, 200), Ordering::Release);
-        SMOOTHING_MS.store(smoothing_ms.clamp(40, 400), Ordering::Release);
+        OPTIONS.store(Options { speed: speed_percent, smoothing: smoothing_ms }.packed(), Ordering::Release);
     }
 
     pub fn set_pass_small_deltas(enabled: bool) {
@@ -341,9 +339,10 @@ impl HighResTimer {
         }
     }
 
-    fn arm(&self, timeout_ms: u32) -> bool {
-        // Negative values are relative; the unit is 100 ns.
-        let due_time = -i64::from(timeout_ms) * 10_000;
+    fn arm(&self, duration: Duration) -> bool {
+        // Relative 100 ns units; round up and never arm a zero deadline.
+        let units = duration.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128);
+        let due_time = -(units as i64);
         unsafe {
             SetWaitableTimer(
                 self.handle as _,
@@ -417,8 +416,10 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if delta != 0 {
                     let fine = pass_through_delta(delta, PASS_SMALL_DELTAS.load(Ordering::Acquire));
                     let context = context_at(event.pt);
-                    let accepted = PENDING.offer(context, (!fine).then_some((horizontal, delta)));
+                    let options = Options::unpack(OPTIONS.load(Ordering::Acquire));
+                    let accepted = PENDING.offer_timed(context, (!fine).then_some((horizontal, delta)), options);
                     if signal_accepted(accepted, &ACTIVE, &WAKE_FAILED, || {
+                        if !PENDING.take_idle_wake() { return true; }
                         let handle = WAKE_HANDLE.load(Ordering::Acquire);
                         handle != 0 && SetEvent(handle as _) != 0
                     }) {
@@ -461,53 +462,10 @@ fn pass_through_delta(delta: i32, enabled: bool) -> bool {
     enabled && delta % 120 != 0
 }
 
-enum Axis {
-    Classic(ClassicTailAxis),
-    Fluid(FluidAxis),
-}
-
-impl Axis {
-    fn new(fluid: bool) -> Self {
-        if fluid { Self::Fluid(FluidAxis::default()) }
-        else { Self::Classic(ClassicTailAxis::default()) }
-    }
-
-    fn add(&mut self, delta: i32, speed: u32, smoothing: u32) {
-        match self {
-            Self::Classic(axis) => axis.add(delta, speed, smoothing),
-            Self::Fluid(axis) => axis.add(delta, speed, smoothing),
-        }
-    }
-
-    fn step(&mut self, elapsed: f64, smoothing: u32) -> i32 {
-        match self {
-            Self::Classic(axis) => axis.step(elapsed, smoothing),
-            Self::Fluid(axis) => axis.step(elapsed),
-        }
-    }
-
-    fn is_idle(&self) -> bool {
-        match self {
-            Self::Classic(axis) => axis.is_idle(),
-            Self::Fluid(axis) => axis.is_idle(),
-        }
-    }
-
-    fn remaining_distance(&self) -> f64 {
-        match self {
-            Self::Classic(axis) => axis.remaining_distance(),
-            Self::Fluid(axis) => axis.remaining_distance(),
-        }
-    }
-}
-
-fn cancel_axes(vertical: &mut Axis, horizontal: &mut Axis, fluid: bool, unsent: (i32, i32)) {
-    PENDING.cancel_scaled(
-        vertical.remaining_distance() + f64::from(unsent.0),
-        horizontal.remaining_distance() + f64::from(unsent.1),
-    );
-    *vertical = Axis::new(fluid);
-    *horizontal = Axis::new(fluid);
+fn cancel_motion(motion: &mut Timeline, fluid: bool, unsent: (i32, i32)) {
+    let (vertical, horizontal) = motion.remaining();
+    PENDING.cancel_scaled(vertical + f64::from(unsent.0), horizontal + f64::from(unsent.1));
+    *motion = Timeline::new(fluid);
 }
 
 fn valid_context(token: Token) -> bool {
@@ -516,55 +474,92 @@ fn valid_context(token: Token) -> bool {
         && PENDING.is_current(token)
 }
 
+fn wait_until(wake: &WakeEvent, timer: Option<&HighResTimer>, deadline: Instant) -> WakeResult {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return WakeResult::Timeout; }
+    if let Some(timer) = timer {
+        if timer.arm(remaining) {
+            let handles = [wake.handle() as _, timer.handle as _];
+            return match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+                WAIT_OBJECT_0 => WakeResult::Signaled,
+                value if value == WAIT_OBJECT_0 + 1 => WakeResult::Timeout,
+                _ => WakeResult::Failed,
+            };
+        }
+    }
+    // Older systems may not have a high-resolution timer. Round up to
+    // milliseconds and check the monotonic deadline again after waking.
+    let ms = remaining.as_nanos().div_ceil(1_000_000).clamp(1, u128::from(u32::MAX - 1)) as u32;
+    wake.wait(ms)
+}
+
 fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
     struct StopOnDrop;
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
+            PENDING.disarm_idle_wait();
             ACTIVE.store(false, Ordering::Release);
         }
     }
     let _stop_on_drop = StopOnDrop;
-    let mut vertical = Axis::new(fluid);
-    let mut horizontal = Axis::new(fluid);
+    let mut motion = Timeline::new(fluid);
     let mut token: Option<Token> = None;
-    let mut previous = Instant::now();
+    let mut cadence = Cadence::default();
+    let mut impulses = Vec::with_capacity(MAX_EVENTS);
     let timer = HighResTimer::new();
+
     while ACTIVE.load(Ordering::Acquire) {
+        if let Some(deadline) = cadence.deadline() {
+            if Instant::now() < deadline {
+                if wait_until(&wake_event, timer.as_ref().ok(), deadline) == WakeResult::Failed {
+                    mark_wake_failure(&ACTIVE, &WAKE_FAILED);
+                    break;
+                }
+                // A stale or stop signal is not permission to emit early.
+                continue;
+            }
+        } else {
+            if PENDING.prepare_idle_wait() {
+                let result = wake_event.wait(SAFETY_WAIT_MS);
+                PENDING.disarm_idle_wait();
+                if result == WakeResult::Failed {
+                    mark_wake_failure(&ACTIVE, &WAKE_FAILED);
+                    break;
+                }
+                continue;
+            }
+            // First frame is due one interval after waking for pending work.
+            cadence.start(Instant::now());
+            continue;
+        }
+
         #[cfg(test)]
         ANIMATION_ITERATIONS.fetch_add(1, Ordering::Relaxed);
 
-        let now = Instant::now();
-        let elapsed_ms = now.duration_since(previous).as_secs_f64() * 1000.0;
-        previous = now;
-
-        let speed = SPEED_PERCENT.load(Ordering::Acquire);
-        let smoothing = SMOOTHING_MS.load(Ordering::Acquire);
-        let batch: Batch = PENDING.drain();
+        let (batch, cutoff) = PENDING.drain_into(&mut impulses);
         if token != batch.token {
-            cancel_axes(&mut vertical, &mut horizontal, fluid, (0, 0));
+            cancel_motion(&mut motion, fluid, (0, 0));
             token = batch.token;
         }
 
-        // No context queries during idle polling. With active work, re-check
-        // the live context even if no further physical wheel input arrives.
         if let Some(current) = token {
-            if batch.has_delta() || !vertical.is_idle() || !horizontal.is_idle() {
+            if batch.has_delta() || motion.has_work() {
                 if !valid_context(current) {
                     PENDING.invalidate_token(current);
                     PENDING.cancel_raw(batch);
-                    cancel_axes(&mut vertical, &mut horizontal, fluid, (0, 0));
+                    cancel_motion(&mut motion, fluid, (0, 0));
                     token = None;
                 } else {
-                    vertical.add(batch.vertical, speed, smoothing);
-                    horizontal.add(batch.horizontal, speed, smoothing);
-
-                    let v = vertical.step(elapsed_ms, smoothing);
-                    let h = horizontal.step(elapsed_ms, smoothing);
-                    // The generation check catches invalidations by the hook
-                    // after the snapshot. No Win32 API makes the snapshot
-                    // and injection atomic; client tests remain necessary.
-                    if !ACTIVE.load(Ordering::Acquire) || !PENDING.is_current(current) {
-                        cancel_axes(&mut vertical, &mut horizontal, fluid, (v, h));
+                    let live = Options::unpack(OPTIONS.load(Ordering::Acquire));
+                    let (v, h) = motion.frame(&impulses, cutoff, live);
+                    // Revalidate immediately before injection, including the
+                    // live context, because a large batch takes time to age.
+                    if !ACTIVE.load(Ordering::Acquire)
+                        || !PENDING.is_current(current)
+                        || ((v != 0 || h != 0) && !valid_context(current))
+                    {
+                        PENDING.invalidate_token(current);
+                        cancel_motion(&mut motion, fluid, (v, h));
                         token = None;
                     } else if (v != 0 || h != 0) && !send_wheel_steps(v, h) {
                         SEND_FAILED.store(true, Ordering::Release);
@@ -575,32 +570,10 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
             }
         }
 
-        let has_work = !vertical.is_idle() || !horizontal.is_idle();
-        let wait_result = if has_work {
-            match &timer {
-                Ok(timer) if timer.arm(ANIMATION_INTERVAL_MS) => {
-                    let handles = [wake_event.handle() as _, timer.handle as _];
-                    match unsafe {
-                        WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
-                    } {
-                        WAIT_OBJECT_0 => WakeResult::Signaled,
-                        value if value == WAIT_OBJECT_0 + 1 => WakeResult::Timeout,
-                        _ => WakeResult::Failed,
-                    }
-                }
-                // Fallback for systems without a high-resolution timer.
-                _ => wake_event.wait(ANIMATION_INTERVAL_MS),
-            }
-        } else {
-            let result = wake_event.wait(SAFETY_WAIT_MS);
-            // A long idle wait is not part of the animation interval.
-            previous = Instant::now();
-            result
-        };
-        if wait_result == WakeResult::Failed {
-            ACTIVE.store(false, Ordering::Release);
-            break;
-        }
+        // Schedule from completion; missed frames never produce bursts.
+        // If a new impulse arrived during processing and the curve is idle,
+        // the next loop observes the pending queue before sleeping.
+        cadence.finish(Instant::now(), motion.has_work());
     }
 }
 
@@ -621,15 +594,24 @@ fn wheel_input(delta: i32, horizontal: bool) -> INPUT {
 }
 
 fn send_wheel_steps(vertical: i32, horizontal: i32) -> bool {
-    // One insertion batch for both axes reduces the gap between them.
-    let inputs = [
-        wheel_input(vertical, false),
-        wheel_input(horizontal, true),
-    ];
-    let (start, count) = if vertical == 0 { (1, 1) }
-        else if horizontal == 0 { (0, 1) }
-        else { (0, 2) };
-    unsafe { SendInput(count, inputs.as_ptr().add(start), std::mem::size_of::<INPUT>() as i32) == count }
+    // WM_MOUSEWHEEL exposes a signed 16-bit delta. A delayed frame can
+    // accumulate more than that. Split into representable pieces, still one
+    // SendInput call. The queue's absolute cap and the current tail cap bound
+    // normal output to about 92,161 units/axis (at most three pieces each).
+    let mut inputs: [INPUT; 6] = std::array::from_fn(|_| wheel_input(0, false));
+    let mut len = 0;
+    for (mut delta, horizontal) in [(vertical, false), (horizontal, true)] {
+        while delta != 0 {
+            let part = delta.clamp(-32_767, 32_767);
+            let Some(slot) = inputs.get_mut(len) else { return false; };
+            *slot = wheel_input(part, horizontal);
+            len += 1;
+            delta -= part;
+        }
+    }
+    len == 0 || unsafe {
+        SendInput(len as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) == len as u32
+    }
 }
 
 #[cfg(test)]
@@ -782,7 +764,7 @@ mod tests {
             // Unsupported systems use the event-timeout fallback in animate().
             return;
         };
-        assert!(timer.arm(8));
+        assert!(timer.arm(Duration::from_millis(8)));
         let handles = [timer.handle as _];
         let result = unsafe { WaitForMultipleObjects(1, handles.as_ptr(), 0, INFINITE) };
         assert_eq!(result, WAIT_OBJECT_0);

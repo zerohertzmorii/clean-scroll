@@ -1,8 +1,14 @@
 //! Bounded, context-tagged wheel input. No OS calls or waiting in offer().
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+use crate::scroll_timing::{Impulse, Options};
 use std::sync::Mutex;
 
 pub(crate) const MAX_QUEUED_DELTA: i32 = 15_360;
+pub(crate) const MAX_EVENTS: usize = 128;
+// Also bound absolute input, so opposing deltas cannot hide an arbitrarily
+// large burst. The worker's separate tail limit is addressed in W4.
+const MAX_ABSOLUTE_DELTA: u32 = 30_720;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Context {
@@ -23,17 +29,37 @@ pub(crate) struct Batch {
     pub(crate) token: Option<Token>,
     pub(crate) vertical: i32,
     pub(crate) horizontal: i32,
+    pub(crate) count: usize,
 }
 
 impl Batch {
     pub(crate) fn has_delta(&self) -> bool {
-        self.vertical != 0 || self.horizontal != 0
+        self.count != 0
+    }
+}
+
+struct Pending {
+    batch: Batch,
+    events: Vec<Impulse>,
+    vertical_abs: u32,
+    horizontal_abs: u32,
+}
+
+impl Pending {
+    fn clear(&mut self, token: Option<Token>) {
+        self.batch = Batch { token, ..Batch::default() };
+        self.events.clear();
+        self.vertical_abs = 0;
+        self.horizontal_abs = 0;
     }
 }
 
 pub(crate) struct ContextQueue {
     generation: AtomicU64,
-    pending: Mutex<Batch>,
+    pending: Mutex<Pending>,
+    // Armed under the queue lock before an idle wait. The producer consumes
+    // this flag after accepting input; active frames do not need a wake.
+    idle_waiter: AtomicBool,
     // Diagnostic totals, not a full distance ledger: raw and scaled values
     // are deliberately kept separate. No input identities are persisted.
     cancelled_raw: AtomicU64,
@@ -44,7 +70,11 @@ impl ContextQueue {
     pub(crate) const fn new() -> Self {
         Self {
             generation: AtomicU64::new(0),
-            pending: Mutex::new(Batch { token: None, vertical: 0, horizontal: 0 }),
+            pending: Mutex::new(Pending {
+                batch: Batch { token: None, vertical: 0, horizontal: 0, count: 0 },
+                events: Vec::new(), vertical_abs: 0, horizontal_abs: 0,
+            }),
+            idle_waiter: AtomicBool::new(false),
             cancelled_raw: AtomicU64::new(0),
             cancelled_scaled_milli: AtomicU64::new(0),
         }
@@ -52,7 +82,12 @@ impl ContextQueue {
 
     pub(crate) fn reset(&self) {
         self.invalidate();
-        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) = Batch::default();
+        self.idle_waiter.store(false, Ordering::Release);
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.clear(None);
+        // Allocate before installing the hook, not during capture.
+        pending.events.reserve(MAX_EVENTS);
+        drop(pending);
         self.cancelled_raw.store(0, Ordering::Relaxed);
         self.cancelled_scaled_milli.store(0, Ordering::Relaxed);
     }
@@ -85,9 +120,13 @@ impl ContextQueue {
     }
 
     // A missing context (including modifiers) always passes through. If the
-    // worker holds the short queue lock, fail open rather than blocking the
-    // low-level hook, and invalidate any old in-flight gesture.
+    // worker holds the short queue lock, fail open rather than blocking the hook.
+    #[cfg(test)]
     pub(crate) fn offer(&self, context: Option<Context>, delta: Option<(bool, i32)>) -> bool {
+        self.offer_timed(context, delta, Options::default())
+    }
+
+    pub(crate) fn offer_timed(&self, context: Option<Context>, delta: Option<(bool, i32)>, options: Options) -> bool {
         let Some(context) = context else {
             self.invalidate();
             return false;
@@ -97,34 +136,78 @@ impl ContextQueue {
             return false;
         };
         let generation = self.generation.load(Ordering::Acquire);
-        if !pending.token.is_some_and(|t| t.generation == generation && t.context == context) {
-            self.cancel_raw(*pending);
-            let generation = if pending.token.is_some_and(|t| t.generation == generation) {
+        if !pending.batch.token.is_some_and(|t| t.generation == generation && t.context == context) {
+            self.cancel_raw(pending.batch);
+            let generation = if pending.batch.token.is_some_and(|t| t.generation == generation) {
                 self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
             } else {
                 generation
             };
-            *pending = Batch { token: Some(Token { context, generation }), ..Batch::default() };
+            pending.clear(Some(Token { context, generation }));
         }
         let Some((horizontal, delta)) = delta else { return false; };
-        let axis = if horizontal { &mut pending.horizontal } else { &mut pending.vertical };
+        if pending.events.len() >= MAX_EVENTS || delta == 0 { return false; }
+        let (axis, absolute) = if horizontal {
+            (pending.batch.horizontal, pending.horizontal_abs)
+        } else {
+            (pending.batch.vertical, pending.vertical_abs)
+        };
         let Some(next) = axis.checked_add(delta)
             .filter(|next| (-MAX_QUEUED_DELTA..=MAX_QUEUED_DELTA).contains(next))
         else { return false; };
-        *axis = next;
+        let Some(absolute) = absolute.checked_add(delta.unsigned_abs())
+            .filter(|value| *value <= MAX_ABSOLUTE_DELTA)
+        else { return false; };
+        // Stamp acceptance inside the same lock as drain's cutoff. This
+        // prevents a late publication from being aged before the last frame.
+        pending.events.push(Impulse { at: Instant::now(), horizontal, delta, options });
+        if horizontal {
+            pending.batch.horizontal = next;
+            pending.horizontal_abs = absolute;
+        } else {
+            pending.batch.vertical = next;
+            pending.vertical_abs = absolute;
+        }
+        pending.batch.count += 1;
         true
     }
 
-    pub(crate) fn drain(&self) -> Batch {
+    pub(crate) fn take_idle_wake(&self) -> bool {
+        self.idle_waiter.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn prepare_idle_wait(&self) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        // The check and arming share the producer lock. A producer either
+        // published first (we see work) or publishes after arming (it signals).
+        let empty = pending.events.is_empty();
+        self.idle_waiter.store(empty, Ordering::Release);
+        empty
+    }
+
+    pub(crate) fn disarm_idle_wait(&self) {
+        self.idle_waiter.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn drain_into(&self, scratch: &mut Vec<Impulse>) -> (Batch, Instant) {
+        scratch.clear();
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        if pending.token.is_some_and(|token| !self.is_current(token)) {
-            self.cancel_raw(*pending);
-            *pending = Batch::default();
+        if pending.batch.token.is_some_and(|token| !self.is_current(token)) {
+            self.cancel_raw(pending.batch);
+            pending.clear(None);
         }
-        let batch = *pending;
-        pending.vertical = 0;
-        pending.horizontal = 0;
-        batch
+        let batch = pending.batch;
+        // Transfer the preallocated buffers in O(1); never process the
+        // impulses or call Win32 while holding the queue lock.
+        std::mem::swap(&mut pending.events, scratch);
+        pending.clear(batch.token);
+        let cutoff = Instant::now();
+        (batch, cutoff)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> Batch {
+        self.drain_into(&mut Vec::with_capacity(MAX_EVENTS)).0
     }
 }
 
@@ -204,6 +287,57 @@ mod tests {
         assert!(!q.offer(Some(context(1)), Some((false, 120))));
         assert!(q.offer(Some(context(1)), Some((false, -120))));
         assert_eq!(q.drain().vertical, MAX_QUEUED_DELTA - 120);
+    }
+
+    #[test]
+    fn idle_notification_is_consumed_once_and_preexisting_work_prevents_sleep() {
+        let q = ContextQueue::new();
+        assert!(q.prepare_idle_wait());
+        assert!(q.offer(Some(context(1)), Some((false, 120))));
+        assert!(q.take_idle_wake());
+        assert!(q.offer(Some(context(1)), Some((false, 120))));
+        assert!(!q.take_idle_wake());
+        assert!(!q.prepare_idle_wait());
+        q.drain();
+        assert!(q.prepare_idle_wait());
+        q.disarm_idle_wait();
+        assert!(!q.take_idle_wake());
+    }
+
+    #[test]
+    fn ordered_impulses_keep_reversals_and_have_nonoverlapping_frame_cutoffs() {
+        let q = ContextQueue::new();
+        let mut scratch = Vec::with_capacity(MAX_EVENTS);
+        q.offer(Some(context(1)), Some((false, 120)));
+        q.offer(Some(context(1)), Some((false, -120)));
+        let (batch, cutoff) = q.drain_into(&mut scratch);
+        assert!(batch.has_delta());
+        assert_eq!(batch.vertical, 0);
+        assert_eq!(scratch.len(), 2);
+        assert_eq!((scratch[0].delta, scratch[1].delta), (120, -120));
+        assert!(scratch[0].at <= scratch[1].at && scratch[1].at <= cutoff);
+        q.offer(Some(context(1)), Some((true, 120)));
+        let (_, next_cutoff) = q.drain_into(&mut scratch);
+        assert!(cutoff <= scratch[0].at && scratch[0].at <= next_cutoff);
+    }
+
+    #[test]
+    fn event_capacity_bounds_even_zero_net_motion() {
+        let q = ContextQueue::new();
+        for i in 0..MAX_EVENTS {
+            assert!(q.offer(Some(context(1)), Some((false, if i % 2 == 0 { 120 } else { -120 }))));
+        }
+        assert!(!q.offer(Some(context(1)), Some((false, 120))));
+        assert_eq!(q.drain().count, MAX_EVENTS);
+    }
+
+    #[test]
+    fn absolute_budget_bounds_opposing_large_impulses() {
+        let q = ContextQueue::new();
+        assert!(q.offer(Some(context(1)), Some((false, MAX_QUEUED_DELTA))));
+        assert!(q.offer(Some(context(1)), Some((false, -MAX_QUEUED_DELTA))));
+        assert!(!q.offer(Some(context(1)), Some((false, 120))));
+        assert_eq!(q.drain().count, 2);
     }
 
     #[test]

@@ -1,0 +1,236 @@
+//! OS-independent event chronology and frame cadence.
+use std::time::{Duration, Instant};
+use crate::smoothing::{ClassicTailAxis, FluidAxis};
+
+pub(crate) const INTERVAL: Duration = Duration::from_millis(12);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) speed: u32,
+    pub(crate) smoothing: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self { Self { speed: 100, smoothing: 160 } }
+}
+
+impl Options {
+    pub(crate) fn packed(self) -> u32 {
+        (self.smoothing.clamp(40, 400) << 16) | self.speed.clamp(50, 200)
+    }
+
+    pub(crate) fn unpack(value: u32) -> Self {
+        Self { speed: (value & 0xffff).clamp(50, 200), smoothing: (value >> 16).clamp(40, 400) }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Impulse {
+    pub(crate) at: Instant,
+    pub(crate) horizontal: bool,
+    pub(crate) delta: i32,
+    pub(crate) options: Options,
+}
+
+// Only start a frame after its deadline. Late frames do not cause catch-up
+// bursts, and early wake notifications never reset or advance the deadline.
+#[derive(Default)]
+pub(crate) struct Cadence {
+    next: Option<Instant>,
+}
+
+impl Cadence {
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.next }
+
+    pub(crate) fn start(&mut self, now: Instant) {
+        if self.next.is_none() { self.next = Some(now + INTERVAL); }
+    }
+
+    pub(crate) fn finish(&mut self, now: Instant, has_work: bool) {
+        self.next = has_work.then(|| now + INTERVAL);
+    }
+}
+
+pub(crate) enum Axis {
+    Classic(ClassicTailAxis),
+    Fluid(FluidAxis),
+}
+
+impl Axis {
+    pub(crate) fn new(fluid: bool) -> Self {
+        if fluid { Self::Fluid(FluidAxis::default()) }
+        else { Self::Classic(ClassicTailAxis::default()) }
+    }
+
+    pub(crate) fn add(&mut self, delta: i32, speed: u32, smoothing: u32) {
+        match self {
+            Self::Classic(axis) => axis.add(delta, speed, smoothing),
+            Self::Fluid(axis) => axis.add(delta, speed, smoothing),
+        }
+    }
+
+    pub(crate) fn step(&mut self, elapsed: f64, smoothing: u32) -> i32 {
+        match self {
+            Self::Classic(axis) => axis.step(elapsed, smoothing),
+            Self::Fluid(axis) => axis.step(elapsed),
+        }
+    }
+
+    pub(crate) fn is_idle(&self) -> bool {
+        match self {
+            Self::Classic(axis) => axis.is_idle(),
+            Self::Fluid(axis) => axis.is_idle(),
+        }
+    }
+
+    pub(crate) fn remaining_distance(&self) -> f64 {
+        match self {
+            Self::Classic(axis) => axis.remaining_distance(),
+            Self::Fluid(axis) => axis.remaining_distance(),
+        }
+    }
+}
+
+
+pub(crate) struct Timeline {
+    vertical: Axis,
+    horizontal: Axis,
+    cursor: Option<Instant>,
+    options: Options,
+}
+
+impl Timeline {
+    pub(crate) fn new(fluid: bool) -> Self {
+        Self { vertical: Axis::new(fluid), horizontal: Axis::new(fluid), cursor: None, options: Options::default() }
+    }
+
+    pub(crate) fn has_work(&self) -> bool {
+        !self.vertical.is_idle() || !self.horizontal.is_idle()
+    }
+
+    pub(crate) fn remaining(&self) -> (f64, f64) {
+        (self.vertical.remaining_distance(), self.horizontal.remaining_distance())
+    }
+
+    fn advance_to(&mut self, at: Instant) -> (i32, i32) {
+        let Some(previous) = self.cursor else {
+            self.cursor = Some(at);
+            return (0, 0);
+        };
+        let Some(elapsed) = at.checked_duration_since(previous) else {
+            // Defensive handling for a platform clock anomaly. Never rewind.
+            return (0, 0);
+        };
+        self.cursor = Some(at);
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        (self.vertical.step(ms, self.options.smoothing),
+         self.horizontal.step(ms, self.options.smoothing))
+    }
+
+    pub(crate) fn frame(&mut self, events: &[Impulse], cutoff: Instant, live: Options) -> (i32, i32) {
+        let mut out = (0, 0);
+        for event in events {
+            // Age the old curve to the new input's admission time BEFORE
+            // adding it. Intermediate steps are summed, not injected.
+            let step = self.advance_to(event.at.min(cutoff));
+            out.0 += step.0;
+            out.1 += step.1;
+            self.options = event.options;
+            let axis = if event.horizontal { &mut self.horizontal } else { &mut self.vertical };
+            axis.add(event.delta, event.options.speed, event.options.smoothing);
+        }
+        let step = self.advance_to(cutoff);
+        out.0 += step.0;
+        out.1 += step.1;
+        // A slider change without input takes effect from this frame boundary
+        // onward; never apply the new value to elapsed past time.
+        self.options = live;
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn event(at: Instant, delta: i32, horizontal: bool) -> Impulse {
+        Impulse { at, delta, horizontal, options: Options::default() }
+    }
+
+    #[test]
+    fn early_wakes_and_delayed_frames_do_not_move_or_catch_up_deadlines() {
+        let t = Instant::now();
+        let mut cadence = Cadence::default();
+        cadence.start(t);
+        let due = t + INTERVAL;
+        for ms in 1..12 {
+            cadence.start(t + Duration::from_millis(ms));
+            assert_eq!(cadence.deadline(), Some(due));
+        }
+        let late = t + Duration::from_millis(75);
+        cadence.finish(late, true);
+        assert_eq!(cadence.deadline(), Some(late + INTERVAL));
+        cadence.finish(late + INTERVAL, false);
+        assert_eq!(cadence.deadline(), None);
+    }
+
+    #[test]
+    fn fresh_impulse_at_cutoff_is_not_retroactively_aged() {
+        let t = Instant::now();
+        for fluid in [false, true] {
+            let mut one = Timeline::new(fluid);
+            let mut two = Timeline::new(fluid);
+            let cutoff = t + INTERVAL;
+            let a = one.frame(&[event(t, 120, false)], cutoff, Options::default());
+            let b = two.frame(&[event(t, 120, false), event(cutoff, 120, false)], cutoff, Options::default());
+            assert_eq!(a, b);
+            assert!(a.0 > 0);
+            let rest = two.frame(&[], t + Duration::from_secs(2), Options::default());
+            assert_eq!(b.0 + rest.0, 240);
+            assert!(!two.has_work());
+        }
+    }
+
+    #[test]
+    fn timestamped_reversal_and_independent_axes_preserve_distance() {
+        let t = Instant::now();
+        for fluid in [false, true] {
+            let mut timeline = Timeline::new(fluid);
+            let impulses = [
+                event(t, 120, false),
+                event(t + Duration::from_millis(6), -120, false),
+                event(t + Duration::from_millis(8), -240, true),
+            ];
+            let first = timeline.frame(&impulses, t + INTERVAL, Options::default());
+            let rest = timeline.frame(&[], t + Duration::from_secs(2), Options::default());
+            assert_eq!((first.0 + rest.0, first.1 + rest.1), (0, -240));
+        }
+    }
+
+    #[test]
+    fn per_impulse_speed_is_sampled_at_acceptance() {
+        let t = Instant::now();
+        let mut timeline = Timeline::new(false);
+        let mut second = event(t + INTERVAL, 120, false);
+        second.options.speed = 200;
+        let first = timeline.frame(&[event(t, 120, false), second], t + INTERVAL, Options::default());
+        let rest = timeline.frame(&[], t + Duration::from_secs(2), Options::default());
+        assert_eq!(first.0 + rest.0, 360);
+    }
+
+    #[test]
+    fn clock_reversal_never_rewinds_the_timeline() {
+        let t = Instant::now();
+        let mut timeline = Timeline::new(false);
+        let first = timeline.frame(&[event(t, 120, false)], t + INTERVAL, Options::default());
+        assert_eq!(timeline.frame(&[], t, Options::default()), (0, 0));
+        let rest = timeline.frame(&[], t + Duration::from_secs(2), Options::default());
+        assert_eq!(first.0 + rest.0, 120);
+    }
+
+    #[test]
+    fn options_round_trip_and_clamp() {
+        let options = Options { speed: 173, smoothing: 241 };
+        assert_eq!(Options::unpack(options.packed()), options);
+        assert_eq!(Options::unpack(Options { speed: 0, smoothing: 999 }.packed()), Options { speed: 50, smoothing: 400 });
+    }
+}
