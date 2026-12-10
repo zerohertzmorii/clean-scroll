@@ -41,10 +41,15 @@ cargo build --release
 
 ## Limitations
 
-- Windows 11 was not tested.
+- Windows 11 client acceptance is still pending. Server CI is not client testing.
 - Touchpads, Firefox and elevated windows are not fully tested. Some
   applications collect small wheel deltas, and elevated windows may reject
   synthetic input.
+- Ctrl, Shift and Alt wheel gestures bypass smoothing in the development
+  candidate. Pending smoothing is cancelled on detected modifier, focus,
+  capture, foreground or hovered-window changes. These checks are best effort:
+  Windows does not atomically bind a synthetic wheel event to the sampled
+  context, and applications can have multiple scroll areas in one window.
 - The hook is global and the executable is not signed.
 - Windows can remove a low-level hook without a reliable notification. If
   smoothing stops, toggle it off and on again.

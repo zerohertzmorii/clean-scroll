@@ -1,14 +1,14 @@
 //! Opt-in global mouse-wheel hook. Injected events are never intercepted again.
 
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LPARAM, LRESULT, WPARAM, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, LPARAM, LRESULT, POINT, WPARAM, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{
@@ -17,17 +17,18 @@ use windows_sys::Win32::System::Threading::{
     TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetPhysicalCursorPos,
+    WindowFromPhysicalPoint, GUITHREADINFO, MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
     HHOOK, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, WH_MOUSE_LL, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_USER,
 };
 
 use crate::smoothing::{ClassicTailAxis, FluidAxis};
 
-const MAX_QUEUED_DELTA: i32 = 15_360;
+use crate::scroll_context::{Batch, Context, ContextQueue, Token};
 const ANIMATION_INTERVAL_MS: u32 = 12;
 // Fallback bound for a lost wake or quit signal, so a failed SetEvent or
 // PostThreadMessageW cannot block shutdown forever. Longer than strictly
@@ -41,8 +42,7 @@ static SEND_FAILED: AtomicBool = AtomicBool::new(false);
 static WAKE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static HOOK_REMOVED: AtomicBool = AtomicBool::new(false);
-static PENDING_VERTICAL: AtomicI32 = AtomicI32::new(0);
-static PENDING_HORIZONTAL: AtomicI32 = AtomicI32::new(0);
+static PENDING: ContextQueue = ContextQueue::new();
 static SPEED_PERCENT: AtomicU32 = AtomicU32::new(100);
 static SMOOTHING_MS: AtomicU32 = AtomicU32::new(160);
 static WAKE_HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -81,8 +81,7 @@ impl WheelHook {
         WAKE_FAILED.store(false, Ordering::Release);
         #[cfg(test)]
         HOOK_REMOVED.store(false, Ordering::Release);
-        PENDING_VERTICAL.store(0, Ordering::Release);
-        PENDING_HORIZONTAL.store(0, Ordering::Release);
+        PENDING.reset();
 
         let wake_event = Arc::new(WakeEvent::new()?);
         WAKE_HANDLE.store(wake_event.handle(), Ordering::Release);
@@ -261,8 +260,7 @@ impl Drop for WheelHook {
             let _ = thread.join();
         }
         WAKE_HANDLE.store(0, Ordering::Release);
-        PENDING_VERTICAL.store(0, Ordering::Release);
-        PENDING_HORIZONTAL.store(0, Ordering::Release);
+        // The next successful start resets the inactive queue and diagnostics.
     }
 }
 
@@ -367,23 +365,60 @@ impl Drop for HighResTimer {
     }
 }
 
+// Use physical screen coordinates consistently with MSLLHOOKSTRUCT.pt.
+// The identity is deliberately conservative, not a prediction of which
+// particular control a browser or other application will scroll.
+fn modifier_down() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU].into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 })
+}
+
+fn context_at(point: POINT) -> Option<Context> {
+    if modifier_down() { return None; }
+    unsafe {
+        let foreground = GetForegroundWindow();
+        let hovered = WindowFromPhysicalPoint(point);
+        if foreground.is_null() || hovered.is_null() { return None; }
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut info) == 0
+            || info.hwndActive != foreground
+            || GetForegroundWindow() != foreground
+            || modifier_down()
+        {
+            return None;
+        }
+        Some(Context {
+            foreground: foreground as usize,
+            hovered: hovered as usize,
+            focus: info.hwndFocus as usize,
+            capture: info.hwndCapture as usize,
+        })
+    }
+}
+
+fn current_context() -> Option<Context> {
+    let mut point = POINT::default();
+    if unsafe { GetPhysicalCursorPos(&mut point) } == 0 { return None; }
+    context_at(point)
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == 0 && lparam != 0 && ACTIVE.load(Ordering::Acquire) {
         let event = &*(lparam as *const MSLLHOOKSTRUCT);
-        let queue = match wparam as u32 {
-            WM_MOUSEWHEEL => Some(&PENDING_VERTICAL),
-            WM_MOUSEHWHEEL => Some(&PENDING_HORIZONTAL),
-            _ => None,
-        };
         if event.flags & LLMHF_INJECTED == 0 {
-            if let Some(queue) = queue {
+            let horizontal = match wparam as u32 {
+                WM_MOUSEWHEEL => Some(false),
+                WM_MOUSEHWHEEL => Some(true),
+                _ => None,
+            };
+            if let Some(horizontal) = horizontal {
                 let delta = (event.mouseData >> 16) as u16 as i16 as i32;
                 if delta != 0 {
-                    if pass_through_delta(delta, PASS_SMALL_DELTAS.load(Ordering::Acquire)) {
-                        // This is a delta heuristic, not device identification.
-                        return CallNextHookEx(null_mut(), code, wparam, lparam);
-                    }
-                    if enqueue_and_wake(queue, delta, &ACTIVE, &WAKE_FAILED, || {
+                    let fine = pass_through_delta(delta, PASS_SMALL_DELTAS.load(Ordering::Acquire));
+                    let context = context_at(event.pt);
+                    let accepted = PENDING.offer(context, (!fine).then_some((horizontal, delta)));
+                    if signal_accepted(accepted, &ACTIVE, &WAKE_FAILED, || {
                         let handle = WAKE_HANDLE.load(Ordering::Acquire);
                         handle != 0 && SetEvent(handle as _) != 0
                     }) {
@@ -413,8 +448,8 @@ fn hook_message_loop(stop: &AtomicBool) {
     }
 }
 
-fn enqueue_and_wake(queue: &AtomicI32, delta: i32, active: &AtomicBool, failed: &AtomicBool, signal: impl FnOnce() -> bool) -> bool {
-    if !queue_delta(queue, delta) { return false; }
+fn signal_accepted(accepted: bool, active: &AtomicBool, failed: &AtomicBool, signal: impl FnOnce() -> bool) -> bool {
+    if !accepted { return false; }
     if !signal() { mark_wake_failure(active, failed); }
     // The event was accepted into the queue, even if signaling failed. It may
     // already have been consumed, so never pass this same event through too.
@@ -424,16 +459,6 @@ fn enqueue_and_wake(queue: &AtomicI32, delta: i32, active: &AtomicBool, failed: 
 /// Optional conservative heuristic; a delta does not identify its device.
 fn pass_through_delta(delta: i32, enabled: bool) -> bool {
     enabled && delta % 120 != 0
-}
-
-fn queue_delta(queue: &AtomicI32, delta: i32) -> bool {
-    queue
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-            current
-                .checked_add(delta)
-                .filter(|next| (-MAX_QUEUED_DELTA..=MAX_QUEUED_DELTA).contains(next))
-        })
-        .is_ok()
 }
 
 enum Axis {
@@ -467,6 +492,28 @@ impl Axis {
             Self::Fluid(axis) => axis.is_idle(),
         }
     }
+
+    fn remaining_distance(&self) -> f64 {
+        match self {
+            Self::Classic(axis) => axis.remaining_distance(),
+            Self::Fluid(axis) => axis.remaining_distance(),
+        }
+    }
+}
+
+fn cancel_axes(vertical: &mut Axis, horizontal: &mut Axis, fluid: bool, unsent: (i32, i32)) {
+    PENDING.cancel_scaled(
+        vertical.remaining_distance() + f64::from(unsent.0),
+        horizontal.remaining_distance() + f64::from(unsent.1),
+    );
+    *vertical = Axis::new(fluid);
+    *horizontal = Axis::new(fluid);
+}
+
+fn valid_context(token: Token) -> bool {
+    PENDING.is_current(token)
+        && current_context() == Some(token.context)
+        && PENDING.is_current(token)
 }
 
 fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
@@ -479,6 +526,7 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
     let _stop_on_drop = StopOnDrop;
     let mut vertical = Axis::new(fluid);
     let mut horizontal = Axis::new(fluid);
+    let mut token: Option<Token> = None;
     let mut previous = Instant::now();
     let timer = HighResTimer::new();
     while ACTIVE.load(Ordering::Acquire) {
@@ -491,18 +539,40 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
 
         let speed = SPEED_PERCENT.load(Ordering::Acquire);
         let smoothing = SMOOTHING_MS.load(Ordering::Acquire);
-        vertical.add(PENDING_VERTICAL.swap(0, Ordering::AcqRel), speed, smoothing);
-        horizontal.add(PENDING_HORIZONTAL.swap(0, Ordering::AcqRel), speed, smoothing);
+        let batch: Batch = PENDING.drain();
+        if token != batch.token {
+            cancel_axes(&mut vertical, &mut horizontal, fluid, (0, 0));
+            token = batch.token;
+        }
 
-        let vertical_step = vertical.step(elapsed_ms, smoothing);
-        let horizontal_step = horizontal.step(elapsed_ms, smoothing);
-        if (vertical_step != 0 && !send_wheel(vertical_step, false))
-            || (horizontal_step != 0 && !send_wheel(horizontal_step, true))
-        {
-            // Fail open: subsequent physical wheel events pass through normally.
-            SEND_FAILED.store(true, Ordering::Release);
-            ACTIVE.store(false, Ordering::Release);
-            break;
+        // No context queries during idle polling. With active work, re-check
+        // the live context even if no further physical wheel input arrives.
+        if let Some(current) = token {
+            if batch.has_delta() || !vertical.is_idle() || !horizontal.is_idle() {
+                if !valid_context(current) {
+                    PENDING.invalidate_token(current);
+                    PENDING.cancel_raw(batch);
+                    cancel_axes(&mut vertical, &mut horizontal, fluid, (0, 0));
+                    token = None;
+                } else {
+                    vertical.add(batch.vertical, speed, smoothing);
+                    horizontal.add(batch.horizontal, speed, smoothing);
+
+                    let v = vertical.step(elapsed_ms, smoothing);
+                    let h = horizontal.step(elapsed_ms, smoothing);
+                    // The generation check catches invalidations by the hook
+                    // after the snapshot. No Win32 API makes the snapshot
+                    // and injection atomic; client tests remain necessary.
+                    if !ACTIVE.load(Ordering::Acquire) || !PENDING.is_current(current) {
+                        cancel_axes(&mut vertical, &mut horizontal, fluid, (v, h));
+                        token = None;
+                    } else if (v != 0 || h != 0) && !send_wheel_steps(v, h) {
+                        SEND_FAILED.store(true, Ordering::Release);
+                        ACTIVE.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
         }
 
         let has_work = !vertical.is_idle() || !horizontal.is_idle();
@@ -534,87 +604,97 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
     }
 }
 
-fn send_wheel(delta: i32, horizontal: bool) -> bool {
-    let input = INPUT {
+fn wheel_input(delta: i32, horizontal: bool) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
                 dx: 0,
                 dy: 0,
                 mouseData: delta as u32,
-                dwFlags: if horizontal {
-                    MOUSEEVENTF_HWHEEL
-                } else {
-                    MOUSEEVENTF_WHEEL
-                },
+                dwFlags: if horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL },
                 time: 0,
                 dwExtraInfo: 0,
             },
         },
-    };
-    unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+    }
+}
+
+fn send_wheel_steps(vertical: i32, horizontal: i32) -> bool {
+    // One insertion batch for both axes reduces the gap between them.
+    let inputs = [
+        wheel_input(vertical, false),
+        wheel_input(horizontal, true),
+    ];
+    let (start, count) = if vertical == 0 { (1, 1) }
+        else if horizontal == 0 { (0, 1) }
+        else { (0, 2) };
+    unsafe { SendInput(count, inputs.as_ptr().add(start), std::mem::size_of::<INPUT>() as i32) == count }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        enqueue_and_wake, hook_message_loop, pass_through_delta, queue_delta, Axis, HighResTimer, HookThreadReservation, WakeEvent, WakeResult, WheelHook, ACTIVE,
-        ANIMATION_ITERATIONS, HOOK_REMOVED, MAX_QUEUED_DELTA,
+        signal_accepted, hook_message_loop, pass_through_delta, Axis, HighResTimer, HookThreadReservation, WakeEvent, WakeResult, WheelHook, ACTIVE,
+        ANIMATION_ITERATIONS, HOOK_REMOVED,
     };
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crate::scroll_context::{Context, ContextQueue, MAX_QUEUED_DELTA};
     use std::time::Duration;
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
 
-    #[test]
-    fn queue_is_bounded_and_rejects_overflow() {
-        let queue = AtomicI32::new(MAX_QUEUED_DELTA - 100);
-        assert!(!queue_delta(&queue, 120));
-        assert_eq!(queue.load(Ordering::Relaxed), MAX_QUEUED_DELTA - 100);
+    fn test_context() -> Context {
+        Context { foreground: 1, hovered: 2, focus: 3, capture: 0 }
     }
 
     #[test]
     fn failed_wake_disables_future_processing_without_replaying_accepted_input() {
-        let queue = AtomicI32::new(0);
+        let queue = ContextQueue::new();
         let active = AtomicBool::new(true);
         let failed = AtomicBool::new(false);
-        assert!(enqueue_and_wake(&queue, 120, &active, &failed, || false));
-        assert_eq!(queue.load(Ordering::Acquire), 120);
+        let accepted = queue.offer(Some(test_context()), Some((false, 120)));
+        assert!(signal_accepted(accepted, &active, &failed, || false));
+        assert_eq!(queue.drain().vertical, 120);
         assert!(!active.load(Ordering::Acquire));
         assert!(failed.load(Ordering::Acquire));
     }
 
     #[test]
     fn failed_wake_after_concurrent_dequeue_still_does_not_replay() {
-        let queue = AtomicI32::new(0);
+        let queue = ContextQueue::new();
         let active = AtomicBool::new(true);
         let failed = AtomicBool::new(false);
-        assert!(enqueue_and_wake(&queue, 120, &active, &failed, || {
-            assert_eq!(queue.swap(0, Ordering::AcqRel), 120);
+        let accepted = queue.offer(Some(test_context()), Some((false, 120)));
+        assert!(signal_accepted(accepted, &active, &failed, || {
+            assert_eq!(queue.drain().vertical, 120);
             false
         }));
-        assert_eq!(queue.load(Ordering::Acquire), 0);
+        assert_eq!(queue.drain().vertical, 0);
         assert!(!active.load(Ordering::Acquire));
         assert!(failed.load(Ordering::Acquire));
     }
 
     #[test]
     fn full_queue_passes_input_without_signaling_or_disabling() {
-        let queue = AtomicI32::new(MAX_QUEUED_DELTA);
+        let queue = ContextQueue::new();
         let active = AtomicBool::new(true);
         let failed = AtomicBool::new(false);
-        assert!(!enqueue_and_wake(&queue, 120, &active, &failed, || panic!("must not signal")));
+        assert!(queue.offer(Some(test_context()), Some((false, MAX_QUEUED_DELTA))));
+        let accepted = queue.offer(Some(test_context()), Some((false, 120)));
+        assert!(!signal_accepted(accepted, &active, &failed, || panic!("must not signal")));
         assert!(active.load(Ordering::Acquire));
         assert!(!failed.load(Ordering::Acquire));
     }
 
     #[test]
     fn successful_wake_keeps_processing_enabled() {
-        let queue = AtomicI32::new(0);
+        let queue = ContextQueue::new();
         let active = AtomicBool::new(true);
         let failed = AtomicBool::new(false);
-        assert!(enqueue_and_wake(&queue, -120, &active, &failed, || true));
-        assert_eq!(queue.load(Ordering::Acquire), -120);
+        let accepted = queue.offer(Some(test_context()), Some((false, -120)));
+        assert!(signal_accepted(accepted, &active, &failed, || true));
+        assert_eq!(queue.drain().vertical, -120);
         assert!(active.load(Ordering::Acquire));
         assert!(!failed.load(Ordering::Acquire));
     }
@@ -645,13 +725,6 @@ mod tests {
         assert!(HookThreadReservation::acquire(&flag).is_none());
         drop(first);
         assert!(HookThreadReservation::acquire(&flag).is_some());
-    }
-
-    #[test]
-    fn queue_accumulates_valid_input() {
-        let queue = AtomicI32::new(120);
-        assert!(queue_delta(&queue, -120));
-        assert_eq!(queue.load(Ordering::Relaxed), 0);
     }
 
     #[test]

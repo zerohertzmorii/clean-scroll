@@ -20,6 +20,8 @@ impl ClassicTailAxis {
 
     pub fn is_idle(&self) -> bool { self.time_left_ms <= 0.0 }
 
+    pub(crate) fn remaining_distance(&self) -> f64 { self.remaining + self.carry }
+
     pub fn step(&mut self, elapsed_ms: f64, smoothing_ms: u32) -> i32 {
         if elapsed_ms <= 0.0 || self.is_idle() { return 0; }
         let duration = f64::from(smoothing_ms.max(1)) * 3.0;
@@ -61,6 +63,8 @@ impl FluidAxis {
     }
 
     pub fn is_idle(&self) -> bool { self.time_left_ms <= 0.0 }
+
+    pub(crate) fn remaining_distance(&self) -> f64 { self.remaining + self.carry }
 
     pub fn step(&mut self, elapsed_ms: f64) -> i32 {
         if elapsed_ms <= 0.0 || self.is_idle() { return 0; }
@@ -162,6 +166,21 @@ mod tests {
                 assert!(axis.is_idle());
             }
             assert_eq!(total, expected);
+        }
+    }
+
+    #[test]
+    fn cancellation_distance_includes_unemitted_rounding_remainder() {
+        for delta in [120, -120] {
+            let mut classic = ClassicTailAxis::default();
+            let mut fluid = FluidAxis::default();
+            classic.add(delta, 103, 160);
+            fluid.add(delta, 103, 160);
+            let classic_sent = classic.step(12.0, 160);
+            let fluid_sent = fluid.step(12.0);
+            let total = f64::from(delta) * 1.03;
+            assert!((f64::from(classic_sent) + classic.remaining_distance() - total).abs() < 1e-9);
+            assert!((f64::from(fluid_sent) + fluid.remaining_distance() - total).abs() < 1e-9);
         }
     }
 
