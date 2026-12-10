@@ -104,6 +104,7 @@ jobs:
 
       - name: Smoke test installation and autostart cleanup
         if: matrix.revision == 'candidate'
+        timeout-minutes: 3
         shell: pwsh
         run: |
           ./installer/smoke-test.ps1 -Setup $env:CANDIDATE_SETUP
@@ -214,4 +215,24 @@ jobs:
           name: w8-review-${{ matrix.os }}-${{ github.sha }}
           path: validation-artifacts/
           if-no-files-found: warn
+          retention-days: 30
+
+      - name: Package reviewed preview payloads
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          ./scripts/package-release.ps1 -CandidateExe 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe' -Setup $env:CANDIDATE_SETUP -OutputDirectory 'release-artifacts'
+
+      - name: Upload preview payloads only
+        if: matrix.revision == 'candidate'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v0.27.0-preview-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            release-artifacts/Clean-Scroll-0.27-Portable.zip
+            release-artifacts/Clean-Scroll-0.27-Setup.exe
+            release-artifacts/RELEASE-NOTES.md
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/RELEASE-IDENTITY.json
+          if-no-files-found: error
           retention-days: 30

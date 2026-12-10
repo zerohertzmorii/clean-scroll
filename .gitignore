@@ -5,3 +5,26 @@
 *.exe
 *.o
 *.zip
+
+# Client evidence stays local. These are convenience guards, not a security boundary.
+/release-artifacts/
+/validation-artifacts/
+/reference-w6/
+/reference-w81/
+/private-evidence/
+/local-test-results/
+**/manual-evidence/
+**/raw/
+**/runs/
+**/*-RETURN-*/
+**/*-RETURN*/
+*.log
+*.etl
+*.dmp
+*.reg
+*.csv
+*.png
+*.pfx
+*.pem
+.env
+.env.*

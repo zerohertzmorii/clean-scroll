@@ -200,3 +200,12 @@ activity. W6 explicitly selects them on a disposable hosted interactive desktop;
 they do not become part of the ordinary test invocation or run on arbitrary
 self-hosted desktops. A full client report, including actual input delivery and
 comparable resource results, is required to close the Windows release gate.
+
+## Evidence handling
+
+Keep raw client evidence in a private location outside the repository. Review
+reports before sharing: omit account names, home paths, device or monitor IDs,
+unrelated window titles, registry exports, machine names and credentials. Do
+not upload client RETURN archives as release assets or public CI artifacts.
+Publish sanitized technical observations and limitations only; the original
+private evidence remains available for authorized review.

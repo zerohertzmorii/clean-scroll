@@ -512,7 +512,7 @@ pub unsafe fn open(owner:HWND)->Result<HWND,&'static str>{
         layout_key:Cell::new(None),layout_busy:Cell::new(false),layout_ready:Cell::new(false),moving:Cell::new(false),
         caption_icon:RefCell::new(SmallIcon::default()),caption_size:Cell::new((0,0))});
     PENDING_VIEW.with(|s|*s.borrow_mut()=Some(v.clone()));
-    let hwnd=CreateWindowExW(EX_STYLE,class_name.as_ptr(),wide("Clean Scroll 0.26").as_ptr(),STYLE,
+    let hwnd=CreateWindowExW(EX_STYLE,class_name.as_ptr(),wide("Clean Scroll 0.27").as_ptr(),STYLE,
         CW_USEDEFAULT,CW_USEDEFAULT,WIDTH+20,HEIGHT+42,owner,null_mut(),instance,null());
     drop(PENDING_VIEW.with(|s|s.borrow_mut().take()));
     if hwnd.is_null(){

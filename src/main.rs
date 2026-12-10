@@ -110,7 +110,7 @@ impl Default for App {
 }
 
 unsafe fn error(hwnd: HWND, text: &str) {
-    MessageBoxW(hwnd, wide(text).as_ptr(), wide("Clean Scroll 0.26").as_ptr(), MB_OK | MB_ICONERROR);
+    MessageBoxW(hwnd, wide(text).as_ptr(), wide("Clean Scroll 0.27").as_ptr(), MB_OK | MB_ICONERROR);
 }
 
 fn settings_snapshot(app: &App) -> preferences::Settings {
@@ -133,7 +133,7 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_MESSAGE;
     data.hIcon = icon;
-    let text = wide(if active { "Clean Scroll 0.26 - Smoothing enabled" } else { "Clean Scroll 0.26 - Smoothing disabled" });
+    let text = wide(if active { "Clean Scroll 0.27 - Smoothing enabled" } else { "Clean Scroll 0.27 - Smoothing disabled" });
     let n = text.len().min(data.szTip.len());
     data.szTip[..n].copy_from_slice(&text[..n]);
     Shell_NotifyIconW(action, &data) != 0
@@ -349,7 +349,7 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
             if cleanup { std::process::exit(2); }
-            MessageBoxW(null_mut(), wide("Clean Scroll is already running in the notification area. Exit the other version first.").as_ptr(), wide("Clean Scroll 0.26").as_ptr(), MB_OK);
+            MessageBoxW(null_mut(), wide("Clean Scroll is already running in the notification area. Exit the other version first.").as_ptr(), wide("Clean Scroll 0.27").as_ptr(), MB_OK);
             return;
         }
         // Explicit uninstaller maintenance mode: no window, hook, tray,
@@ -364,7 +364,7 @@ fn main() {
         let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class_name.as_ptr(), ..std::mem::zeroed() };
         if RegisterClassW(&class) == 0 { error(null_mut(), "Could not register the window class."); CloseHandle(mutex); return; }
         TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
-        let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.26").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
+        let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.27").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { error(null_mut(), "Could not create the background window."); CloseHandle(mutex); return; }
         let mut app = App::default();
         if !refresh_tray(hwnd,&mut app,NIM_ADD) {

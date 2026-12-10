@@ -1,7 +1,9 @@
 # Clean Scroll
 
 Mouse wheel smoothing targeting Windows 10 and Windows 11 x64.
-The `v0.27-windows` branch is a development candidate; client acceptance is pending.
+The `v0.27-windows` branch prepares version 0.27.0 as a preview candidate.
+Focused Windows 10 checks have been completed, but full Windows 10/11 client
+acceptance is still open. See [preview status](docs/v0.27-preview.md).
 
 A low-level mouse hook captures wheel events and re-sends them as a short series
 of smaller steps, so scrolling keeps moving briefly after the wheel stops.
@@ -62,11 +64,14 @@ cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc
   The candidate uninstaller removes only its own matching autostart value
   when the installed executable is available. It keeps shared settings and
   foreign values. If cleanup cannot run, it warns; check the startup entry
-  manually. No in-place upgrade or automatic autostart activation.
+  manually. Version 0.27 uses a separate installer identity and default folder
+  from 0.26. Existing 0.27 registrations, recognized legacy directories and
+  existing destinations are refused. No in-place upgrade or automatic autostart
+  activation. Installed versions share the settings and single-instance guard.
 
 ## Limitations
 
-- Windows 10/11 client acceptance is still pending. Server CI is not client testing.
+- Full Windows 10/11 client acceptance is still pending. Server CI is not client testing.
 - Touchpads, Firefox and elevated windows are not fully tested. Some
   applications collect small wheel deltas, and elevated windows may reject
   synthetic input.
@@ -97,3 +102,13 @@ published release or proof of a client performance improvement.
 
 See [implementation and validation](docs/v0.27-validation.md) and
 [Windows client acceptance and measurement procedure](docs/windows-client-acceptance.md).
+
+## Privacy and release evidence
+
+The application performs its wheel processing locally and has no telemetry or
+network client. Public packages are built on hosted CI from reviewed source
+files, not from personal computers. Keep raw client results, system inventories,
+local paths, screenshots and registry exports private. Publish only reviewed,
+non-identifying technical summaries. The ignore rules reduce accidental staging
+but do not prevent a forced commit. Inspect staged changes and author metadata
+before publishing.
