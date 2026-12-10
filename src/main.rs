@@ -5,6 +5,7 @@ mod autostart;
 mod preferences;
 mod smoothing;
 mod scroll_context;
+mod scroll_budget;
 mod scroll_timing;
 mod ui;
 mod wheel_hook;
@@ -277,12 +278,13 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             if app.hook.as_ref().is_some_and(|hook| !hook.is_active()) {
                 let failed = app.hook.as_ref().is_some_and(WheelHook::send_failed);
                 let wake_failed = app.hook.as_ref().is_some_and(WheelHook::wake_failed);
+                let distance_failed = app.hook.as_ref().is_some_and(WheelHook::distance_failed);
                 app.hook.take();
                 KillTimer(hwnd, 1);
                 save_settings(hwnd, app);
                 tray(hwnd, NIM_MODIFY, false, app.icon);
                 refresh_ui(app);
-                error(hwnd, if wake_failed { "Could not wake the scroll worker. Smoothing is off; one or more pending scroll steps may have been lost." } else if failed { "Windows rejected a scroll event. Smoothing is off." } else { "The mouse hook stopped. Smoothing is off." });
+                error(hwnd, if distance_failed { "Scroll distance accounting failed. Smoothing is off; pending motion was cancelled." } else if wake_failed { "Could not wake the scroll worker. Smoothing is off; pending motion was cancelled." } else if failed { "Windows rejected all or part of a scroll batch. Smoothing is off; pending motion was cancelled." } else { "The mouse hook stopped. Smoothing is off." });
             }
         }
     }

@@ -13,7 +13,8 @@ impl ClassicTailAxis {
     pub fn add(&mut self, delta: i32, speed_percent: u32, smoothing_ms: u32) {
         if delta == 0 { return; }
         let scaled = f64::from(delta) * f64::from(speed_percent) / 100.0;
-        self.remaining = (self.remaining + scaled).clamp(-30_720.0, 30_720.0);
+        // Capacity is enforced before the hook accepts an impulse.
+        self.remaining += scaled;
         self.duration_ms = f64::from(smoothing_ms.max(1)) * 3.0;
         self.time_left_ms = if self.remaining == 0.0 { 0.0 } else { self.duration_ms };
     }
@@ -54,7 +55,8 @@ impl FluidAxis {
     pub fn add(&mut self, delta: i32, speed_percent: u32, smoothing_ms: u32) {
         if delta == 0 { return; }
         let scaled = f64::from(delta) * f64::from(speed_percent) / 100.0;
-        self.remaining = (self.remaining + scaled).clamp(-30_720.0, 30_720.0);
+        // Capacity is enforced before the hook accepts an impulse.
+        self.remaining += scaled;
         self.time_left_ms = if self.remaining == 0.0 {
             0.0
         } else {

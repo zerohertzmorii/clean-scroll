@@ -50,6 +50,10 @@ cargo build --release
   capture, foreground or hovered-window changes. These checks are best effort:
   Windows does not atomically bind a synthetic wheel event to the sampled
   context, and applications can have multiple scroll areas in one window.
+- The development candidate bounds combined queued and in-flight scaled
+  motion. An overload passes the triggering wheel input through unscaled and
+  cancels the old tail instead of silently clamping accepted input. Stale
+  frames and insertion failures also discard pending motion rather than replay it.
 - The hook is global and the executable is not signed.
 - Windows can remove a low-level hook without a reliable notification. If
   smoothing stops, toggle it off and on again.

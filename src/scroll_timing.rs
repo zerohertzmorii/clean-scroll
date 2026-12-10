@@ -207,6 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn interpolation_never_silently_clamps_admitted_distance() {
+        let t = Instant::now();
+        for fluid in [false, true] {
+            let mut timeline = Timeline::new(fluid);
+            let options = Options { speed: 200, smoothing: 400 };
+            let first = Impulse { at: t, horizontal: false, delta: 15360, options };
+            let second = Impulse { at: t + Duration::from_millis(1), ..first };
+            // Deliberately exceeds the production admission budget to verify
+            // that the pure interpolation never discards accepted distance.
+            let (v, _) = timeline.frame(&[first, second], t + INTERVAL, options);
+            let (tail, _) = timeline.frame(&[], t + Duration::from_secs(3), options);
+            assert_eq!(v + tail, 61440);
+        }
+    }
+
+    #[test]
     fn per_impulse_speed_is_sampled_at_acceptance() {
         let t = Instant::now();
         let mut timeline = Timeline::new(false);

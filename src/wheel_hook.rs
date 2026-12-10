@@ -27,6 +27,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::scroll_context::{Context, ContextQueue, Token, MAX_EVENTS};
+use crate::scroll_budget::{Distance, Settlement};
 use crate::scroll_timing::{Cadence, Options, Timeline};
 #[cfg(test)]
 use crate::scroll_timing::Axis;
@@ -40,6 +41,7 @@ static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SEND_FAILED: AtomicBool = AtomicBool::new(false);
 static WAKE_FAILED: AtomicBool = AtomicBool::new(false);
+static DISTANCE_FAILED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static HOOK_REMOVED: AtomicBool = AtomicBool::new(false);
 static PENDING: ContextQueue = ContextQueue::new();
@@ -78,6 +80,7 @@ impl WheelHook {
         Self::set_options(speed_percent, smoothing_ms);
         SEND_FAILED.store(false, Ordering::Release);
         WAKE_FAILED.store(false, Ordering::Release);
+        DISTANCE_FAILED.store(false, Ordering::Release);
         #[cfg(test)]
         HOOK_REMOVED.store(false, Ordering::Release);
         PENDING.reset();
@@ -212,6 +215,10 @@ impl WheelHook {
     pub fn wake_failed(&self) -> bool {
         WAKE_FAILED.load(Ordering::Acquire)
     }
+
+    pub fn distance_failed(&self) -> bool {
+        DISTANCE_FAILED.load(Ordering::Acquire)
+    }
 }
 
 struct InstalledHook(HHOOK);
@@ -251,13 +258,12 @@ impl Drop for WheelHook {
         self.wake_event.set();
         self.hook_stop.store(true, Ordering::Release);
         unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
-        if let Some(thread) = self.animation_thread.take() {
-            let _ = thread.join();
-        }
+        let worker_panicked = self.animation_thread.take().is_some_and(|thread| thread.join().is_err());
         if let Some(thread) = self.hook_thread.take() {
             let _ = thread.join();
         }
         WAKE_HANDLE.store(0, Ordering::Release);
+        PENDING.stopped(worker_panicked);
         // The next successful start resets the inactive queue and diagnostics.
     }
 }
@@ -462,10 +468,15 @@ fn pass_through_delta(delta: i32, enabled: bool) -> bool {
     enabled && delta % 120 != 0
 }
 
-fn cancel_motion(motion: &mut Timeline, fluid: bool, unsent: (i32, i32)) {
+fn residual(motion: &Timeline) -> Distance {
     let (vertical, horizontal) = motion.remaining();
-    PENDING.cancel_scaled(vertical + f64::from(unsent.0), horizontal + f64::from(unsent.1));
+    Distance::residual(vertical, horizontal)
+}
+
+fn cancel_motion(motion: &mut Timeline, fluid: bool) -> Distance {
+    let remaining = residual(motion);
     *motion = Timeline::new(fluid);
+    remaining
 }
 
 fn valid_context(token: Token) -> bool {
@@ -507,6 +518,9 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
     let mut cadence = Cadence::default();
     let mut impulses = Vec::with_capacity(MAX_EVENTS);
     let timer = HighResTimer::new();
+    // Reject stale frames rather than dumping accumulated motion after a
+    // long scheduling stall or observed suspend gap.
+    const MAX_LATENESS: Duration = Duration::from_millis(250);
 
     while ACTIVE.load(Ordering::Acquire) {
         if let Some(deadline) = cadence.deadline() {
@@ -537,43 +551,74 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
         ANIMATION_ITERATIONS.fetch_add(1, Ordering::Relaxed);
 
         let (batch, cutoff) = PENDING.drain_into(&mut impulses);
+        let mut settlement = Settlement::default();
+        let mut failed = false;
         if token != batch.token {
-            cancel_motion(&mut motion, fluid, (0, 0));
+            settlement.cancelled = cancel_motion(&mut motion, fluid);
             token = batch.token;
         }
 
+        let stale = cadence.deadline().is_some_and(|due| cutoff.saturating_duration_since(due) > MAX_LATENESS)
+            || impulses.first().is_some_and(|event| cutoff.saturating_duration_since(event.at) > MAX_LATENESS);
         if let Some(current) = token {
             if batch.has_delta() || motion.has_work() {
-                if !valid_context(current) {
+                if stale || !valid_context(current) || !ACTIVE.load(Ordering::Acquire) {
                     PENDING.invalidate_token(current);
                     PENDING.cancel_raw(batch);
-                    cancel_motion(&mut motion, fluid, (0, 0));
+                    settlement.cancelled = settlement.cancelled + batch.scaled
+                        + cancel_motion(&mut motion, fluid);
                     token = None;
                 } else {
                     let live = Options::unpack(OPTIONS.load(Ordering::Acquire));
                     let (v, h) = motion.frame(&impulses, cutoff, live);
-                    // Revalidate immediately before injection, including the
-                    // live context, because a large batch takes time to age.
+                    let output = Distance::output(v, h);
                     if !ACTIVE.load(Ordering::Acquire)
                         || !PENDING.is_current(current)
                         || ((v != 0 || h != 0) && !valid_context(current))
                     {
                         PENDING.invalidate_token(current);
-                        cancel_motion(&mut motion, fluid, (v, h));
+                        settlement.cancelled = settlement.cancelled + output
+                            + cancel_motion(&mut motion, fluid);
                         token = None;
-                    } else if (v != 0 || h != 0) && !send_wheel_steps(v, h) {
-                        SEND_FAILED.store(true, Ordering::Release);
-                        ACTIVE.store(false, Ordering::Release);
-                        break;
+                    } else if v != 0 || h != 0 {
+                        match send_wheel_steps(v, h) {
+                            SendResult::All => settlement.inserted = output,
+                            SendResult::None => {
+                                settlement.cancelled = settlement.cancelled + output
+                                    + cancel_motion(&mut motion, fluid);
+                                failed = true;
+                            }
+                            SendResult::Partial => {
+                                settlement.uncertain = output;
+                                settlement.cancelled = settlement.cancelled
+                                    + cancel_motion(&mut motion, fluid);
+                                failed = true;
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Schedule from completion; missed frames never produce bursts.
-        // If a new impulse arrived during processing and the curve is idle,
-        // the next loop observes the pending queue before sleeping.
+        settlement.retained = residual(&motion);
+        if failed {
+            SEND_FAILED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+        }
+        // Release capacity only after accounting for output, cancellation,
+        // and the retained curve. A concurrent new batch remains reserved.
+        if !PENDING.settle_frame(settlement) {
+            DISTANCE_FAILED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            break;
+        }
+        if failed { break; }
+
         cadence.finish(Instant::now(), motion.has_work());
+    }
+    let remaining = cancel_motion(&mut motion, fluid);
+    if !PENDING.settle_frame(Settlement { cancelled: remaining, ..Settlement::default() }) {
+        DISTANCE_FAILED.store(true, Ordering::Release);
     }
 }
 
@@ -593,25 +638,34 @@ fn wheel_input(delta: i32, horizontal: bool) -> INPUT {
     }
 }
 
-fn send_wheel_steps(vertical: i32, horizontal: i32) -> bool {
-    // WM_MOUSEWHEEL exposes a signed 16-bit delta. A delayed frame can
-    // accumulate more than that. Split into representable pieces, still one
-    // SendInput call. The queue's absolute cap and the current tail cap bound
-    // normal output to about 92,161 units/axis (at most three pieces each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendResult { All, None, Partial }
+
+fn classify_send_result(requested: u32, inserted: u32) -> SendResult {
+    if inserted == requested { SendResult::All }
+    else if inserted == 0 { SendResult::None }
+    else { SendResult::Partial }
+}
+
+fn send_wheel_steps(vertical: i32, horizontal: i32) -> SendResult {
+    // Split to the signed 16-bit range of WM_MOUSEWHEEL, while preserving
+    // one insertion batch. The shared per-axis budget bounds the output.
     let mut inputs: [INPUT; 6] = std::array::from_fn(|_| wheel_input(0, false));
     let mut len = 0;
     for (mut delta, horizontal) in [(vertical, false), (horizontal, true)] {
         while delta != 0 {
             let part = delta.clamp(-32_767, 32_767);
-            let Some(slot) = inputs.get_mut(len) else { return false; };
+            let Some(slot) = inputs.get_mut(len) else { return SendResult::None; };
             *slot = wheel_input(part, horizontal);
             len += 1;
             delta -= part;
         }
     }
-    len == 0 || unsafe {
-        SendInput(len as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) == len as u32
-    }
+    if len == 0 { return SendResult::All; }
+    let inserted = unsafe {
+        SendInput(len as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32)
+    };
+    classify_send_result(len as u32, inserted)
 }
 
 #[cfg(test)]
@@ -628,6 +682,14 @@ mod tests {
 
     fn test_context() -> Context {
         Context { foreground: 1, hovered: 2, focus: 3, capture: 0 }
+    }
+
+    #[test]
+    fn partial_send_is_never_treated_as_complete_or_retried() {
+        use super::{classify_send_result, SendResult};
+        assert_eq!(classify_send_result(2, 2), SendResult::All);
+        assert_eq!(classify_send_result(2, 0), SendResult::None);
+        assert_eq!(classify_send_result(2, 1), SendResult::Partial);
     }
 
     #[test]

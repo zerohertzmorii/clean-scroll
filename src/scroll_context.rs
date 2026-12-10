@@ -2,12 +2,13 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use crate::scroll_timing::{Impulse, Options};
+use crate::scroll_budget::{Budget, Distance, Settlement};
 use std::sync::Mutex;
 
 pub(crate) const MAX_QUEUED_DELTA: i32 = 15_360;
 pub(crate) const MAX_EVENTS: usize = 128;
-// Also bound absolute input, so opposing deltas cannot hide an arbitrarily
-// large burst. The worker's separate tail limit is addressed in W4.
+// Also bound raw absolute input. Scaled queue + worker reservations share
+// the separate per-axis budget.
 const MAX_ABSOLUTE_DELTA: u32 = 30_720;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub(crate) struct Batch {
     pub(crate) vertical: i32,
     pub(crate) horizontal: i32,
     pub(crate) count: usize,
+    pub(crate) scaled: Distance,
 }
 
 impl Batch {
@@ -43,6 +45,7 @@ struct Pending {
     events: Vec<Impulse>,
     vertical_abs: u32,
     horizontal_abs: u32,
+    budget: Budget,
 }
 
 impl Pending {
@@ -63,7 +66,7 @@ pub(crate) struct ContextQueue {
     // Diagnostic totals, not a full distance ledger: raw and scaled values
     // are deliberately kept separate. No input identities are persisted.
     cancelled_raw: AtomicU64,
-    cancelled_scaled_milli: AtomicU64,
+    overloads: AtomicU64,
 }
 
 impl ContextQueue {
@@ -71,12 +74,13 @@ impl ContextQueue {
         Self {
             generation: AtomicU64::new(0),
             pending: Mutex::new(Pending {
-                batch: Batch { token: None, vertical: 0, horizontal: 0, count: 0 },
+                batch: Batch { token: None, vertical: 0, horizontal: 0, count: 0, scaled: Distance::ZERO },
                 events: Vec::new(), vertical_abs: 0, horizontal_abs: 0,
+                budget: Budget::new(),
             }),
             idle_waiter: AtomicBool::new(false),
             cancelled_raw: AtomicU64::new(0),
-            cancelled_scaled_milli: AtomicU64::new(0),
+            overloads: AtomicU64::new(0),
         }
     }
 
@@ -85,11 +89,12 @@ impl ContextQueue {
         self.idle_waiter.store(false, Ordering::Release);
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.clear(None);
+        pending.budget = Budget::new();
         // Allocate before installing the hook, not during capture.
         pending.events.reserve(MAX_EVENTS);
         drop(pending);
         self.cancelled_raw.store(0, Ordering::Relaxed);
-        self.cancelled_scaled_milli.store(0, Ordering::Relaxed);
+        self.overloads.store(0, Ordering::Relaxed);
     }
 
     fn invalidate(&self) {
@@ -114,9 +119,27 @@ impl ContextQueue {
         self.cancelled_raw.fetch_add(amount, Ordering::Relaxed);
     }
 
-    pub(crate) fn cancel_scaled(&self, vertical: f64, horizontal: f64) {
-        let milli = ((vertical.abs() + horizontal.abs()) * 1000.0).round() as u64;
-        self.cancelled_scaled_milli.fetch_add(milli, Ordering::Relaxed);
+    fn cancel_pending(&self, pending: &mut Pending) {
+        self.cancel_raw(pending.batch);
+        pending.budget.cancel_queued();
+        pending.clear(None);
+    }
+
+    fn reject_overload(&self, pending: &mut Pending) -> bool {
+        self.overloads.fetch_add(1, Ordering::Relaxed);
+        self.invalidate();
+        self.cancel_pending(pending);
+        false
+    }
+
+    pub(crate) fn settle_frame(&self, s: Settlement) -> bool {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).budget.settle(s)
+    }
+
+    pub(crate) fn stopped(&self, worker_panicked: bool) {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancel_pending(&mut pending);
+        pending.budget.stop(worker_panicked);
     }
 
     // A missing context (including modifiers) always passes through. If the
@@ -137,16 +160,17 @@ impl ContextQueue {
         };
         let generation = self.generation.load(Ordering::Acquire);
         if !pending.batch.token.is_some_and(|t| t.generation == generation && t.context == context) {
-            self.cancel_raw(pending.batch);
             let generation = if pending.batch.token.is_some_and(|t| t.generation == generation) {
                 self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
             } else {
                 generation
             };
+            self.cancel_pending(&mut pending);
             pending.clear(Some(Token { context, generation }));
         }
         let Some((horizontal, delta)) = delta else { return false; };
-        if pending.events.len() >= MAX_EVENTS || delta == 0 { return false; }
+        if delta == 0 { return false; }
+        if pending.events.len() >= MAX_EVENTS { return self.reject_overload(&mut pending); }
         let (axis, absolute) = if horizontal {
             (pending.batch.horizontal, pending.horizontal_abs)
         } else {
@@ -154,10 +178,14 @@ impl ContextQueue {
         };
         let Some(next) = axis.checked_add(delta)
             .filter(|next| (-MAX_QUEUED_DELTA..=MAX_QUEUED_DELTA).contains(next))
-        else { return false; };
+        else { return self.reject_overload(&mut pending); };
         let Some(absolute) = absolute.checked_add(delta.unsigned_abs())
             .filter(|value| *value <= MAX_ABSOLUTE_DELTA)
-        else { return false; };
+        else { return self.reject_overload(&mut pending); };
+        let options = Options::unpack(options.packed());
+        let scaled = Distance::axis(horizontal, i64::from(delta) * i64::from(options.speed));
+        if !pending.budget.admit(scaled) { return self.reject_overload(&mut pending); }
+        pending.batch.scaled = pending.batch.scaled + scaled;
         // Stamp acceptance inside the same lock as drain's cutoff. This
         // prevents a late publication from being aged before the last frame.
         pending.events.push(Impulse { at: Instant::now(), horizontal, delta, options });
@@ -193,10 +221,11 @@ impl ContextQueue {
         scratch.clear();
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         if pending.batch.token.is_some_and(|token| !self.is_current(token)) {
-            self.cancel_raw(pending.batch);
-            pending.clear(None);
+            self.cancel_pending(&mut pending);
         }
         let batch = pending.batch;
+        let drained = pending.budget.drain();
+        debug_assert_eq!(drained, batch.scaled);
         // Transfer the preallocated buffers in O(1); never process the
         // impulses or call Win32 while holding the queue lock.
         std::mem::swap(&mut pending.events, scratch);
@@ -281,12 +310,29 @@ mod tests {
     }
 
     #[test]
-    fn bounded_queue_rejects_overflow_and_accepts_reversal() {
+    fn bounded_queue_rejects_overflow_and_cancels_old_gesture() {
         let q = ContextQueue::new();
         assert!(q.offer(Some(context(1)), Some((false, MAX_QUEUED_DELTA))));
         assert!(!q.offer(Some(context(1)), Some((false, 120))));
         assert!(q.offer(Some(context(1)), Some((false, -120))));
-        assert_eq!(q.drain().vertical, MAX_QUEUED_DELTA - 120);
+        assert_eq!(q.drain().vertical, -120);
+        assert_eq!(q.overloads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn audit_saturation_case_is_rejected_before_suppression() {
+        let q = ContextQueue::new();
+        let options = Options { speed: 200, smoothing: 400 };
+        assert!(q.offer_timed(Some(context(1)), Some((false, MAX_QUEUED_DELTA)), options));
+        let old = q.drain();
+        let token = old.token.unwrap();
+        assert_eq!(old.scaled.v, 3_072_000);
+        // The drained motion still occupies the shared budget.
+        assert!(!q.offer_timed(Some(context(1)), Some((false, MAX_QUEUED_DELTA)), options));
+        assert!(!q.is_current(token));
+        assert!(q.settle_frame(Settlement { cancelled: old.scaled, ..Settlement::default() }));
+        assert!(q.offer_timed(Some(context(1)), Some((false, MAX_QUEUED_DELTA)), options));
+        assert!(q.pending.lock().unwrap().budget.balanced());
     }
 
     #[test]
@@ -328,7 +374,8 @@ mod tests {
             assert!(q.offer(Some(context(1)), Some((false, if i % 2 == 0 { 120 } else { -120 }))));
         }
         assert!(!q.offer(Some(context(1)), Some((false, 120))));
-        assert_eq!(q.drain().count, MAX_EVENTS);
+        assert_eq!(q.drain().count, 0);
+        assert_eq!(q.overloads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -337,7 +384,8 @@ mod tests {
         assert!(q.offer(Some(context(1)), Some((false, MAX_QUEUED_DELTA))));
         assert!(q.offer(Some(context(1)), Some((false, -MAX_QUEUED_DELTA))));
         assert!(!q.offer(Some(context(1)), Some((false, 120))));
-        assert_eq!(q.drain().count, 2);
+        assert_eq!(q.drain().count, 0);
+        assert_eq!(q.overloads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
