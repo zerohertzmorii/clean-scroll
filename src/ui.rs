@@ -1,5 +1,8 @@
 //! On-demand native settings window. No window or animation exists in the tray.
+use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
+use crate::app_events::Event;
 use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -21,7 +24,54 @@ const SIGNAL_RECT: RECT = RECT { left: 220, top: 40, right: 355, bottom: 60 };
 const SPEED_VALUE_RECT: RECT = RECT { left: 270, top: 128, right: 340, bottom: 148 };
 const SMOOTH_VALUE_RECT: RECT = RECT { left: 270, top: 192, right: 340, bottom: 212 };
 
-struct View { owner: HWND, frame: u32, speed: u32, smoothing: u32, active: bool, background: HBRUSH, heading: HFONT }
+// Views are UI-thread-owned. Each callback holds a strong reference, so a
+// nested WM_NCDESTROY cannot free state or drawing resources still in use.
+struct View {
+    owner: HWND,
+    frame: Cell<u32>,
+    speed: Cell<u32>,
+    smoothing: Cell<u32>,
+    active: Cell<bool>,
+    background: Cell<HBRUSH>,
+    heading: Cell<HFONT>,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            let background = self.background.get();
+            let heading = self.heading.get();
+            if !background.is_null() { DeleteObject(background as _); }
+            if !heading.is_null() { DeleteObject(heading as _); }
+        }
+    }
+}
+
+thread_local! {
+    static PENDING_VIEW: RefCell<Option<Rc<View>>> = const { RefCell::new(None) };
+    static LIVE_VIEW: RefCell<Option<(HWND, Rc<View>)>> = const { RefCell::new(None) };
+}
+
+pub fn settings_window() -> HWND {
+    LIVE_VIEW.with(|slot| slot.borrow().as_ref().map_or(null_mut(), |(hwnd, _)| *hwnd))
+}
+
+fn view_for(hwnd: HWND) -> Option<Rc<View>> {
+    LIVE_VIEW.with(|slot| {
+        slot.borrow().as_ref()
+            .filter(|(window, _)| *window == hwnd)
+            .map(|(_, view)| Rc::clone(view))
+    })
+}
+
+fn remove_view(hwnd: HWND) -> Option<(HWND, Rc<View>)> {
+    LIVE_VIEW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.as_ref().is_some_and(|(window, _)| *window == hwnd) {
+            slot.take()
+        } else { None }
+    })
+}
 
 unsafe fn button(hwnd: HWND, label: &str, id: u32, x: i32, y: i32, w: i32, h: i32) {
     let child = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(label).as_ptr(),
@@ -90,11 +140,11 @@ unsafe fn paint(hwnd: HWND, view: &View) {
     let hdc = BeginPaint(hwnd, &mut ps);
     if hdc.is_null() { return; }
     if signal_only(&ps.rcPaint) {
-        if view.background.is_null() { fill(hdc, &SIGNAL_RECT, 0x0022160d); }
-        else { FillRect(hdc, &SIGNAL_RECT, view.background); }
+        if view.background.get().is_null() { fill(hdc, &SIGNAL_RECT, 0x0022160d); }
+        else { FillRect(hdc, &SIGNAL_RECT, view.background.get()); }
         SetBkMode(hdc, TRANSPARENT as i32);
         SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
-        draw_signal(hdc, view.frame, view.active);
+        draw_signal(hdc, view.frame.get(), view.active.get());
         EndPaint(hwnd, &ps);
         return;
     }
@@ -108,15 +158,15 @@ unsafe fn paint(hwnd: HWND, view: &View) {
     SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
     let icon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
     if !icon.is_null() { DrawIconEx(hdc, 19, 17, icon, 38, 38, 0, null_mut(), DI_NORMAL); }
-    let old_font = if view.heading.is_null() { null_mut() } else { SelectObject(hdc, view.heading as _) };
+    let old_font = if view.heading.get().is_null() { null_mut() } else { SelectObject(hdc, view.heading.get() as _) };
     text(hdc, "CLEAN SCROLL", 72, 13, 0x00faf6f2);
-    if !view.heading.is_null() { SelectObject(hdc, old_font); }
+    if !view.heading.get().is_null() { SelectObject(hdc, old_font); }
     text(hdc, "MOTION SYSTEM  /  0.26", 72, 40, 0x00d1c095);
-    draw_signal(hdc, view.frame, view.active);
+    draw_signal(hdc, view.frame.get(), view.active.get());
     text(hdc, "01  /  SPEED", 20, 131, 0x00e2d43c);
     text(hdc, "02  /  SMOOTHING", 20, 195, 0x00e2d43c);
-    text(hdc, &format!("{} %", view.speed), 281, 131, 0x00f7e400);
-    text(hdc, &format!("{} ms", view.smoothing), 281, 195, 0x00f7e400);
+    text(hdc, &format!("{} %", view.speed.get()), 281, 131, 0x00f7e400);
+    text(hdc, &format!("{} ms", view.smoothing.get()), 281, 195, 0x00f7e400);
     EndPaint(hwnd, &ps);
 }
 
@@ -181,16 +231,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     // this UI thread. Never dereference a pointer sent from another thread.
     if pointer_message(msg) && InSendMessageEx(null()) != 0 { return 0; }
     if msg == WM_NCCREATE {
-        let create = &*(lp as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+        if !settings_window().is_null() { return 0; }
+        let pending = PENDING_VIEW.with(|slot| slot.borrow_mut().take());
+        let Some(view) = pending else { return 0; };
+        LIVE_VIEW.with(|slot| *slot.borrow_mut() = Some((hwnd, view)));
+        return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut View;
+    let view = view_for(hwnd);
     match msg {
         WM_CREATE => {
-            if !ptr.is_null() {
-                (*ptr).background = CreateSolidBrush(0x0022160d);
-                (*ptr).heading = CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
-            }
+            let Some(view) = view.as_ref() else { return -1; };
+            view.background.set(CreateSolidBrush(0x0022160d));
+            view.heading.set(CreateFontW(-19, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr()));
             button(hwnd, "Enable smoothing", TOGGLE, 20, 82, 320, 34);
             if !slider(hwnd, SLIDER_SPEED, 149, 50, 200, 100) || !slider(hwnd, SLIDER_SMOOTH, 213, 40, 400, 160) { return -1; }
             button(hwnd, "Pass through fine wheel steps", FINE, 20, 269, 320, 31);
@@ -200,7 +252,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetTimer(hwnd, ANIMATION, 500, None);
             return 0;
         }
-        WM_PAINT => { if !ptr.is_null() { paint(hwnd, &*ptr); return 0; } }
+        WM_PAINT => { if let Some(view) = view.as_ref() { paint(hwnd, view); return 0; } }
         WM_DRAWITEM if lp != 0 => { draw_button(&*(lp as *const DRAWITEMSTRUCT)); return 1; }
         WM_NOTIFY if lp != 0 => {
             let header = &*(lp as *const NMHDR);
@@ -210,24 +262,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if draw.dwDrawStage == 1 { draw_slider(draw, id); return 4; }
             }
         }
-        WM_CTLCOLORSTATIC if !ptr.is_null() && !(*ptr).background.is_null() => {
-            SetBkColor(wp as HDC, 0x0022160d);
-            return (*ptr).background as isize;
+        WM_CTLCOLORSTATIC => {
+            if let Some(view) = view.as_ref() {
+                let background = view.background.get();
+                if !background.is_null() {
+                    SetBkColor(wp as HDC, 0x0022160d);
+                    return background as isize;
+                }
+            }
         }
-        WM_TIMER if wp == ANIMATION && !ptr.is_null() => {
-            (*ptr).frame = ((*ptr).frame + 1) % 32;
-            InvalidateRect(hwnd, &SIGNAL_RECT, 0);
+        WM_TIMER if wp == ANIMATION => {
+            if let Some(view) = view.as_ref() {
+                view.frame.set((view.frame.get() + 1) % 32);
+                InvalidateRect(hwnd, &SIGNAL_RECT, 0);
+            }
             return 0;
         }
-        WM_HSCROLL if !ptr.is_null() && lp != 0 => {
+        WM_HSCROLL if lp != 0 => {
+            let Some(view) = view.as_ref() else { return 0; };
             let control = lp as HWND;
             for id in [SLIDER_SPEED, SLIDER_SMOOTH] {
                 if control == GetDlgItem(hwnd, id as i32) {
                     let value = SendMessageW(control, TBM_GETPOS, 0, 0);
-                    let previous = if id == SLIDER_SPEED { (*ptr).speed } else { (*ptr).smoothing };
-                    if PostMessageW((*ptr).owner, UI_VALUE, id as usize, value) != 0 {
-                        if id == SLIDER_SPEED { (*ptr).speed = value as u32; }
-                        else { (*ptr).smoothing = value as u32; }
+                    let previous = if id == SLIDER_SPEED { view.speed.get() } else { view.smoothing.get() };
+                    if crate::queue_event(view.owner, Event::Value(id, value as u32)) {
+                        if id == SLIDER_SPEED { view.speed.set(value as u32); }
+                        else { view.smoothing.set(value as u32); }
                         let label = if id == SLIDER_SPEED { &SPEED_VALUE_RECT } else { &SMOOTH_VALUE_RECT };
                         InvalidateRect(hwnd, label, 0);
                     } else {
@@ -242,9 +302,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return 0;
         }
-        WM_COMMAND if !ptr.is_null() => {
-            let id = (wp & 0xffff) as u32;
-            PostMessageW((*ptr).owner, UI_COMMAND, id as usize, 0);
+        WM_COMMAND => {
+            if let Some(view) = view.as_ref() {
+                let id = (wp & 0xffff) as u32;
+                crate::queue_event(view.owner, Event::Command(id));
+            }
             return 0;
         }
         UI_REFRESH => {
@@ -267,15 +329,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 (false, false) => "○  Profile: Classic",
             };
             SetWindowTextW(profile, wide(profile_label).as_ptr());
-            if !ptr.is_null() && (*ptr).active != active {
-                (*ptr).active = active;
-                InvalidateRect(hwnd, &SIGNAL_RECT, 0);
+            if let Some(view) = view.as_ref() {
+                if view.active.replace(active) != active {
+                    InvalidateRect(hwnd, &SIGNAL_RECT, 0);
+                }
             }
             let speed = (lp as u32) & 0xffff;
             let smoothing = ((lp as u32) >> 16) & 0xffff;
-            if !ptr.is_null() {
-                (*ptr).speed = speed;
-                (*ptr).smoothing = smoothing;
+            if let Some(view) = view.as_ref() {
+                view.speed.set(speed);
+                view.smoothing.set(smoothing);
                 InvalidateRect(hwnd, &SPEED_VALUE_RECT, 0);
                 InvalidateRect(hwnd, &SMOOTH_VALUE_RECT, 0);
             }
@@ -289,12 +352,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_SIZE if wp == SIZE_MINIMIZED as usize => { DestroyWindow(hwnd); return 0; }
         WM_CLOSE => { DestroyWindow(hwnd); return 0; }
-        WM_NCDESTROY if !ptr.is_null() => {
+        WM_NCDESTROY => {
+            let removed = remove_view(hwnd);
             KillTimer(hwnd, ANIMATION);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            if !(*ptr).background.is_null() { DeleteObject((*ptr).background as _); }
-            if !(*ptr).heading.is_null() { DeleteObject((*ptr).heading as _); }
-            drop(Box::from_raw(ptr));
+            // The local callback reference (and any outer callback reference)
+            // keeps GDI objects alive until the last user has returned.
+            drop(removed);
         }
         _ => {}
     }
@@ -336,7 +399,7 @@ mod tests {
 }
 
 pub unsafe fn open(owner: HWND) -> Result<HWND, &'static str> {
-    let existing = FindWindowW(wide(CLASS_NAME).as_ptr(), null());
+    let existing = settings_window();
     if !existing.is_null() { ShowWindow(existing, SW_RESTORE); SetForegroundWindow(existing); return Ok(existing); }
     let instance = GetModuleHandleW(null());
     let controls = INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES };
@@ -344,11 +407,27 @@ pub unsafe fn open(owner: HWND) -> Result<HWND, &'static str> {
     let class_name = wide(CLASS_NAME);
     let class = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance, lpszClassName: class_name.as_ptr(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), ..std::mem::zeroed() };
     if RegisterClassW(&class) == 0 && GetLastError() != 1410 { return Err("Could not register the settings window class."); }
-    let view = Box::new(View { owner, frame: 0, speed: 100, smoothing: 160, active: false, background: null_mut(), heading: null_mut() });
-    let ptr = Box::into_raw(view);
+    let view = Rc::new(View {
+        owner, frame: Cell::new(0), speed: Cell::new(100), smoothing: Cell::new(160),
+        active: Cell::new(false), background: Cell::new(null_mut()), heading: Cell::new(null_mut()),
+    });
+    PENDING_VIEW.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&view)));
     let window = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.26").as_ptr(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        CW_USEDEFAULT, CW_USEDEFAULT, 380, 420, owner, null_mut(), instance, ptr.cast());
-    if window.is_null() { return Err("Could not open the settings window."); }
+        CW_USEDEFAULT, CW_USEDEFAULT, 380, 420, owner, null_mut(), instance, null());
+    // If creation failed before WM_NCCREATE, the pending Rc is still ours.
+    // If it failed later, WM_NCDESTROY normally removed the live Rc already.
+    drop(PENDING_VIEW.with(|slot| slot.borrow_mut().take()));
+    if window.is_null() {
+        let leftover = LIVE_VIEW.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(_, live)| Rc::ptr_eq(live, &view)) {
+                slot.take()
+            } else { None }
+        });
+        drop(leftover);
+        return Err("Could not open the settings window.");
+    }
+    if settings_window() != window { return Err("The settings window closed during creation."); }
     let dark: i32 = 1;
     // Windows may decline this attribute; retain the system frame if so.
     DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&dark as *const i32).cast(), std::mem::size_of::<i32>() as u32);

@@ -1,12 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod app_events;
 mod autostart;
 mod preferences;
 mod smoothing;
 mod ui;
 mod wheel_hook;
 
+use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
+use app_events::{Event, Mailbox, Push};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -16,6 +19,28 @@ use wheel_hook::WheelHook;
 
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const OPEN_SETTINGS: u32 = WM_APP + 6;
+const APP_WAKE: u32 = WM_APP + 7;
+
+thread_local! {
+    static MAILBOX: RefCell<Mailbox> = RefCell::new(Mailbox::default());
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+// A wake message also releases GetMessage when the event originated in a
+// synchronous send. Nested modal loops may consume it, but never the mailbox.
+pub(crate) unsafe fn queue_event(hwnd: HWND, event: Event) -> bool {
+    let outcome = MAILBOX.with(|m| m.borrow_mut().push(event));
+    match outcome {
+        Push::Queued => true,
+        Push::Closed => false,
+        Push::Wake if PostMessageW(hwnd, APP_WAKE, 0, 0) != 0 => true,
+        Push::Wake | Push::Overflow => {
+            MAILBOX.with(|m| m.borrow_mut().fail());
+            PostQuitMessage(1);
+            false
+        }
+    }
+}
 const TOGGLE: u32 = 100;
 const FINE: u32 = 101;
 const AUTOSTART: u32 = 102;
@@ -37,13 +62,12 @@ struct App {
     smoothing: u32,
     fluid: bool,
     settings_dirty: bool,
-    taskbar_created: u32,
     icon: HICON,
 }
 
 impl Default for App {
     fn default() -> Self {
-        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, taskbar_created: 0, icon: null_mut() }
+        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, icon: null_mut() }
     }
 }
 
@@ -51,10 +75,13 @@ unsafe fn error(hwnd: HWND, text: &str) {
     MessageBoxW(hwnd, wide(text).as_ptr(), wide("Clean Scroll 0.26").as_ptr(), MB_OK | MB_ICONERROR);
 }
 
+fn settings_snapshot(app: &App) -> preferences::Settings {
+    preferences::Settings { enabled: app.hook.is_some(), fine: app.fine, fluid: app.fluid,
+        speed: app.speed as u16, smoothing: app.smoothing as u16 }
+}
+
 unsafe fn save_settings(hwnd: HWND, app: &mut App) {
-    let settings = preferences::Settings { enabled: app.hook.is_some(), fine: app.fine, fluid: app.fluid,
-        speed: app.speed as u16, smoothing: app.smoothing as u16 };
-    match preferences::save(settings) {
+    match preferences::save(settings_snapshot(app)) {
         Ok(()) => app.settings_dirty = false,
         Err(message) => { app.settings_dirty = true; error(hwnd, &message); },
     }
@@ -96,7 +123,7 @@ unsafe fn create_logo(instance: windows_sys::Win32::Foundation::HINSTANCE) -> HI
 }
 
 unsafe fn refresh_ui(app: &App) {
-    let window = FindWindowW(wide("CleanScrollSettings01").as_ptr(), null());
+    let window = ui::settings_window();
     if !window.is_null() {
         let auto = autostart::status();
         let enabled = matches!(auto, Ok(Some(true)));
@@ -168,7 +195,6 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
             Ok(value) => { if let Err(e) = autostart::set(value.is_none()) { error(hwnd, &e); } },
             Err(e) => error(hwnd, &e),
         },
-        QUIT => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
         SPEED_75 | SPEED_100 | SPEED_150 => {
             app.speed = match command { SPEED_75 => 75, SPEED_150 => 150, _ => 100 };
             WheelHook::set_options(app.speed, app.smoothing);
@@ -183,77 +209,82 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
     }
 }
 
+// No App pointer is installed on the window. Even if a Win32 call pumps
+// messages, the callback cannot access App. Only the outer loop runs commands.
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
-    if !app_ptr.is_null() {
-        if msg == TRAY_MESSAGE && (lp as u32 == WM_RBUTTONUP || lp as u32 == WM_LBUTTONUP) {
-            if lp as u32 == WM_LBUTTONUP {
-                // Leave any incoming cross-thread send before creating the
-                // window, so its local creation notifications are not rejected.
-                if PostMessageW(hwnd, OPEN_SETTINGS, 0, 0) == 0 { error(hwnd, "Could not schedule the settings window."); }
-                return 0;
-            }
-            let (active, fine, fluid, speed, smoothing) = {
-                let app = &*app_ptr;
-                (app.hook.is_some(), app.fine, app.fluid, app.speed, app.smoothing)
-            };
-            let command = show_menu(hwnd, active, fine, fluid, speed, smoothing);
-            if command != 0 { handle_command(hwnd, &mut *app_ptr, command); refresh_ui(&*app_ptr); }
+    let event = match msg {
+        TRAY_MESSAGE if lp as u32 == WM_LBUTTONUP => Event::OpenSettings,
+        TRAY_MESSAGE if lp as u32 == WM_RBUTTONUP => Event::ShowMenu,
+        OPEN_SETTINGS => Event::OpenSettings,
+        ui::UI_VALUE => Event::Value(wp as u32, lp as u32),
+        ui::UI_COMMAND => Event::Command(wp as u32),
+        WM_TIMER if wp == 1 => Event::Monitor,
+        WM_TIMER if wp == 2 => Event::Save,
+        WM_CLOSE => Event::Command(QUIT),
+        APP_WAKE => return 0,
+        WM_DESTROY => {
+            MAILBOX.with(|m| m.borrow_mut().close());
+            PostQuitMessage(0);
             return 0;
         }
-        let app = &mut *app_ptr;
-        if msg == OPEN_SETTINGS {
-            match ui::open(hwnd) {
-                Ok(window) => { SendMessageW(window, WM_SETICON, ICON_SMALL as usize, app.icon as isize); refresh_ui(app); },
-                Err(message) => error(hwnd, message),
+        _ if msg != 0 && TASKBAR_CREATED.with(|id| id.get() == msg) => Event::TaskbarCreated,
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    };
+    queue_event(hwnd, event);
+    0
+}
+
+// This function is called exclusively by the outer message loop (or initial
+// startup), never from a window procedure, even during a modal Win32 call.
+unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
+    match event {
+        Event::OpenSettings => match ui::open(hwnd) {
+            Ok(window) => {
+                SendMessageW(window, WM_SETICON, ICON_SMALL as usize, app.icon as isize);
+                refresh_ui(app);
             }
-            return 0;
+            Err(message) => error(hwnd, message),
+        },
+        Event::ShowMenu => {
+            let command = show_menu(hwnd, app.hook.is_some(), app.fine, app.fluid, app.speed, app.smoothing);
+            // Notifications that arrived while the menu was open precede the
+            // selected command in the mailbox.
+            if command != 0 { queue_event(hwnd, Event::Command(command)); }
         }
-        if msg == ui::UI_VALUE {
-            match wp as u32 {
-                ui::SLIDER_SPEED => app.speed = (lp as u32).clamp(50, 200),
-                ui::SLIDER_SMOOTH => app.smoothing = (lp as u32).clamp(40, 400),
-                _ => return 0,
+        Event::Command(QUIT) => return false,
+        Event::Command(command) => {
+            handle_command(hwnd, app, command);
+            refresh_ui(app);
+        }
+        Event::Value(id, value) => {
+            match id {
+                ui::SLIDER_SPEED => app.speed = value.clamp(50, 200),
+                ui::SLIDER_SMOOTH => app.smoothing = value.clamp(40, 400),
+                _ => return true,
             }
             WheelHook::set_options(app.speed, app.smoothing);
             app.settings_dirty = true;
             if SetTimer(hwnd, 2, 500, None) == 0 { save_settings(hwnd, app); }
-            return 0;
         }
-        if msg == ui::UI_COMMAND { handle_command(hwnd, app, wp as u32); refresh_ui(app); return 0; }
-        if msg == app.taskbar_created && msg != 0 { tray(hwnd, NIM_ADD, app.hook.is_some(), app.icon); return 0; }
-        match msg {
-            WM_TIMER if wp == 2 => {
-                KillTimer(hwnd, 2);
-                if app.settings_dirty { save_settings(hwnd, app); }
-                return 0;
-            }
-            WM_TIMER if wp == 1 => {
-                if app.hook.as_ref().is_some_and(|hook| !hook.is_active()) {
-                    let failed = app.hook.as_ref().is_some_and(WheelHook::send_failed);
-                    let wake_failed = app.hook.as_ref().is_some_and(WheelHook::wake_failed);
-                    app.hook.take();
-                    KillTimer(hwnd, 1);
-                    save_settings(hwnd, app);
-                    tray(hwnd, NIM_MODIFY, false, app.icon);
-                    refresh_ui(app);
-                    error(hwnd, if wake_failed { "Could not wake the scroll worker. Smoothing is off; one or more pending scroll steps may have been lost." } else if failed { "Windows rejected a scroll event. Smoothing is off." } else { "The mouse hook stopped. Smoothing is off." });
-                }
-                return 0;
-            }
-            WM_DESTROY => {
-                KillTimer(hwnd, 2);
-                if app.settings_dirty { save_settings(hwnd, app); }
+        Event::TaskbarCreated => { tray(hwnd, NIM_ADD, app.hook.is_some(), app.icon); }
+        Event::Save => {
+            KillTimer(hwnd, 2);
+            if app.settings_dirty { save_settings(hwnd, app); }
+        }
+        Event::Monitor => {
+            if app.hook.as_ref().is_some_and(|hook| !hook.is_active()) {
+                let failed = app.hook.as_ref().is_some_and(WheelHook::send_failed);
+                let wake_failed = app.hook.as_ref().is_some_and(WheelHook::wake_failed);
                 app.hook.take();
                 KillTimer(hwnd, 1);
-                tray(hwnd, NIM_DELETE, false, app.icon);
-                PostQuitMessage(0);
-                return 0;
+                save_settings(hwnd, app);
+                tray(hwnd, NIM_MODIFY, false, app.icon);
+                refresh_ui(app);
+                error(hwnd, if wake_failed { "Could not wake the scroll worker. Smoothing is off; one or more pending scroll steps may have been lost." } else if failed { "Windows rejected a scroll event. Smoothing is off." } else { "The mouse hook stopped. Smoothing is off." });
             }
-            _ => {}
         }
     }
-    DefWindowProcW(hwnd, msg, wp, lp)
+    true
 }
 
 fn main() {
@@ -269,14 +300,21 @@ fn main() {
         let class_name = wide("CleanScrollTrayWindow01");
         let class = WNDCLASSW { lpfnWndProc: Some(window_proc), hInstance: instance, lpszClassName: class_name.as_ptr(), ..std::mem::zeroed() };
         if RegisterClassW(&class) == 0 { error(null_mut(), "Could not register the window class."); CloseHandle(mutex); return; }
+        TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
         let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.26").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { error(null_mut(), "Could not create the background window."); CloseHandle(mutex); return; }
         let mut app = App::default();
         app.icon = create_logo(instance);
-        if app.icon.is_null() { app.icon = LoadIconW(null_mut(), IDI_APPLICATION); }
-        app.taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&mut app as *mut App) as isize);
-        if !tray(hwnd, NIM_ADD, false, app.icon) { error(hwnd, "Could not create the notification-area icon."); DestroyWindow(hwnd); CloseHandle(mutex); return; }
+        let owns_icon = !app.icon.is_null();
+        if !owns_icon { app.icon = LoadIconW(null_mut(), IDI_APPLICATION); }
+        if !tray(hwnd, NIM_ADD, false, app.icon) {
+            MAILBOX.with(|m| m.borrow_mut().close());
+            DestroyWindow(hwnd);
+            if owns_icon { DestroyIcon(app.icon); }
+            CloseHandle(mutex);
+            error(null_mut(), "Could not create the notification-area icon.");
+            return;
+        }
         match preferences::load() {
             Ok(settings) => {
                 app.fine = settings.fine;
@@ -290,19 +328,33 @@ fn main() {
         // The installer requests this once after installation. Normal launches,
         // including the application's autostart entry, do not pass this flag.
         if std::env::args_os().skip(1).any(|arg| arg == "--show-settings") {
-            if PostMessageW(hwnd, OPEN_SETTINGS, 0, 0) == 0 {
-                error(hwnd, "Could not schedule the settings window.");
-            }
+            queue_event(hwnd, Event::OpenSettings);
         }
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        let mut message_error = None;
+        'run: loop {
+            // Pop into a local before invoking process_event. No RefCell borrow
+            // is live while Win32 can reenter a window procedure.
+            if MAILBOX.with(|m| m.borrow().failed()) { break; }
+            let event = MAILBOX.with(|m| m.borrow_mut().pop());
+            if let Some(event) = event {
+                if !process_event(hwnd, &mut app, event) { break 'run; }
+                continue;
+            }
+
+            let result = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if result == -1 {
+                message_error = Some(format!("The Windows message loop failed (OS error {}).", GetLastError()));
+                break;
+            }
+            if result == 0 { break; }
             // Pointer-bearing control notifications must not arrive as posted
             // messages, which provide no safe ownership of the pointed data.
             if ui::pointer_message(msg.message) { continue; }
             // Only keyboard messages require dialog navigation. Avoid a global
             // window search and heap allocation on timer, paint and mouse messages.
             let handled = if is_keyboard_message(msg.message) {
-                let settings = FindWindowW(wide("CleanScrollSettings01").as_ptr(), null());
+                let settings = ui::settings_window();
                 !settings.is_null() && IsDialogMessageW(settings, &msg) != 0
             } else { false };
             if !handled {
@@ -310,9 +362,28 @@ fn main() {
                 DispatchMessageW(&msg);
             }
         }
-        if !app.hook.is_none() { app.hook.take(); }
-        if !app.icon.is_null() { DestroyIcon(app.icon); }
+        // All normal and exceptional exits share cleanup. Persist the desired
+        // enabled state before dropping the hook, but stop the hook before
+        // presenting any shutdown error dialog.
+        let mailbox_failed = MAILBOX.with(|m| {
+            let mut mailbox = m.borrow_mut();
+            let failed = mailbox.failed();
+            mailbox.close();
+            failed
+        });
+        KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        let save_error = if app.settings_dirty {
+            preferences::save(settings_snapshot(&app)).err()
+        } else { None };
+        app.hook.take();
+        tray(hwnd, NIM_DELETE, false, app.icon);
+        if IsWindow(hwnd) != 0 { DestroyWindow(hwnd); }
+        if owns_icon { DestroyIcon(app.icon); }
         CloseHandle(mutex);
+        if mailbox_failed { error(null_mut(), "The application could not queue a window event safely. Smoothing has stopped."); }
+        if let Some(message) = message_error { error(null_mut(), &message); }
+        if let Some(message) = save_error { error(null_mut(), &message); }
     }
 }
 
