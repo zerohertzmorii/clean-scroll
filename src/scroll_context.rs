@@ -97,7 +97,7 @@ impl ContextQueue {
         self.overloads.store(0, Ordering::Relaxed);
     }
 
-    fn invalidate(&self) {
+    pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 

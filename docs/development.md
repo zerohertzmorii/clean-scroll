@@ -43,6 +43,15 @@ Signed distance accounting tracks accepted, queued, residual, inserted,
 cancelled, uncertain and fault amounts. Partial insertion is uncertain and
 never replayed. A detected worker/accounting failure disables smoothing.
 
+Power notifications and current-session WTS lock/disconnect notifications
+invalidate the motion epoch immediately. Independent suspend, lock and
+disconnect bits prevent a resume from accidentally releasing another pause.
+The hook passes through while paused; the worker checks the gate before
+insertion. This cannot make the final Windows insertion atomic with a
+transition. WTS registration failure is shown in the tray tooltip; physical
+session/power validation remains required. No synthetic health probe or
+periodic hook reinstall is used.
+
 The sampled context is a best-effort guard, not an atomic link between input
 and its target. HWND reuse, brief focus changes, multiple scroll regions in
 one window and UIPI are limitations. The enabled indicator reflects local
@@ -52,7 +61,10 @@ state; Windows can silently remove a timed-out low-level hook.
 
 The tray window procedure queues typed commands. Only the outer message loop
 changes application state, even when a modal window pumps messages. The
-bounded mailbox coalesces redundant timer/slider events. Settings views use
+bounded mailbox coalesces redundant timer/slider events.
+If the tray icon cannot be modified or re-added, smoothing is stopped and
+registration is retried up to five times at one-second intervals. Persistent
+failure exits with a visible error; recovery does not silently re-enable it. Settings views use
 UI-thread reference counting so drawing resources survive reentrant callbacks.
 
 The settings window uses owner-drawn buttons, native trackbars and static

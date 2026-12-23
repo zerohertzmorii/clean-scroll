@@ -14,6 +14,7 @@ pub(crate) enum Event {
     Save,
     TaskbarCreated,
     DisplaySettings,
+    TrayRetry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +38,7 @@ impl Mailbox {
 
         // Repeated timers or shell restarts can arrive while a modal window
         // pumps messages. One pending notification of each type is sufficient.
-        if matches!(event, Event::Monitor | Event::Save | Event::TaskbarCreated | Event::DisplaySettings)
+        if matches!(event, Event::Monitor | Event::Save | Event::TaskbarCreated | Event::DisplaySettings | Event::TrayRetry)
             && self.queue.contains(&event)
         {
             return Push::Queued;
@@ -131,12 +132,14 @@ mod tests {
             mailbox.push(Event::Save);
             mailbox.push(Event::TaskbarCreated);
             mailbox.push(Event::DisplaySettings);
+            mailbox.push(Event::TrayRetry);
         }
         assert!(!mailbox.failed());
         assert_eq!(mailbox.pop(), Some(Event::Monitor));
         assert_eq!(mailbox.pop(), Some(Event::Save));
         assert_eq!(mailbox.pop(), Some(Event::TaskbarCreated));
         assert_eq!(mailbox.pop(), Some(Event::DisplaySettings));
+        assert_eq!(mailbox.pop(), Some(Event::TrayRetry));
         assert_eq!(mailbox.pop(), None);
     }
 

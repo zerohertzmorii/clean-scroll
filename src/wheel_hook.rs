@@ -37,6 +37,7 @@ use crate::scroll_timing::Axis;
 // still returns immediately because the signals usually succeed.
 const SAFETY_WAIT_MS: u32 = 5000;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE: crate::session_gate::PauseGate = crate::session_gate::PauseGate::new();
 static HOOK_RUNNING: AtomicBool = AtomicBool::new(false);
 static HOOK_THREAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static SEND_FAILED: AtomicBool = AtomicBool::new(false);
@@ -234,6 +235,12 @@ impl WheelHook {
             wake_event,
             hook_stop,
         })
+    }
+
+    // Called on the window thread, including nested modal message loops.
+    // Invalidate queued and in-flight epochs without waiting for either worker.
+    pub(crate) fn lifecycle_transition(reason: u32, pause: bool) {
+        LIFECYCLE.transition(reason, pause, || PENDING.invalidate());
     }
 
     pub fn set_options(speed_percent: u32, smoothing_ms: u32) {
@@ -451,7 +458,7 @@ fn current_context() -> Option<Context> {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == 0 && lparam != 0 && ACTIVE.load(Ordering::Acquire) {
+    if code == 0 && lparam != 0 && ACTIVE.load(Ordering::Acquire) && !LIFECYCLE.paused() {
         let event = &*(lparam as *const MSLLHOOKSTRUCT);
         if event.flags & LLMHF_INJECTED == 0 {
             let horizontal = match wparam as u32 {
@@ -523,9 +530,11 @@ fn cancel_motion(motion: &mut Timeline, fluid: bool) -> Distance {
 }
 
 fn valid_context(token: Token) -> bool {
-    PENDING.is_current(token)
+    !LIFECYCLE.paused()
+        && PENDING.is_current(token)
         && current_context() == Some(token.context)
         && PENDING.is_current(token)
+        && !LIFECYCLE.paused()
 }
 
 fn wait_until(wake: &WakeEvent, timer: Option<&HighResTimer>, deadline: Instant) -> WakeResult {
@@ -616,6 +625,7 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
                     let (v, h) = motion.frame(&impulses, cutoff, live);
                     let output = Distance::output(v, h);
                     if !ACTIVE.load(Ordering::Acquire)
+                        || LIFECYCLE.paused()
                         || !PENDING.is_current(current)
                         || ((v != 0 || h != 0) && !valid_context(current))
                     {

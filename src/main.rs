@@ -7,6 +7,7 @@ mod smoothing;
 mod scroll_context;
 mod scroll_budget;
 mod scroll_timing;
+mod session_gate;
 mod ui;
 mod wheel_hook;
 
@@ -16,6 +17,7 @@ use app_events::{Event, Mailbox, Push};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
@@ -24,6 +26,8 @@ use wheel_hook::WheelHook;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const OPEN_SETTINGS: u32 = WM_APP + 6;
 const APP_WAKE: u32 = WM_APP + 7;
+const TRAY_RETRY_TIMER: usize = 3;
+const TRAY_RETRY_LIMIT: u8 = 5;
 
 thread_local! {
     static MAILBOX: RefCell<Mailbox> = RefCell::new(Mailbox::default());
@@ -95,6 +99,8 @@ struct App {
     icon: SmallIcon,
     paused_icon: SmallIcon,
     tray_size:(i32,i32),
+    tray_retries: u8,
+    session_registered: bool,
 }
 
 impl App {
@@ -105,7 +111,7 @@ impl App {
 
 impl Default for App {
     fn default() -> Self {
-        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, icon: SmallIcon::default(), paused_icon: SmallIcon::default(), tray_size:(0,0) }
+        Self { hook: None, fine: true, speed: 100, smoothing: 160, fluid: false, settings_dirty: false, icon: SmallIcon::default(), paused_icon: SmallIcon::default(), tray_size:(0,0), tray_retries: 0, session_registered: false }
     }
 }
 
@@ -125,7 +131,7 @@ unsafe fn save_settings(hwnd: HWND, app: &mut App) {
     }
 }
 
-unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
+unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON, session_registered: bool) -> bool {
     let mut data: NOTIFYICONDATAW = std::mem::zeroed();
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
@@ -133,7 +139,12 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = TRAY_MESSAGE;
     data.hIcon = icon;
-    let text = wide(if active { "Clean Scroll 0.27 - Smoothing enabled" } else { "Clean Scroll 0.27 - Smoothing disabled" });
+    let text = wide(match (active, session_registered) {
+        (true, true) => "Clean Scroll 0.27 - Smoothing enabled locally",
+        (false, true) => "Clean Scroll 0.27 - Smoothing disabled",
+        (true, false) => "Clean Scroll 0.27 - Enabled locally; session notifications unavailable",
+        (false, false) => "Clean Scroll 0.27 - Disabled; session notifications unavailable",
+    });
     let n = text.len().min(data.szTip.len());
     data.szTip[..n].copy_from_slice(&text[..n]);
     Shell_NotifyIconW(action, &data) != 0
@@ -141,16 +152,42 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON) -> bool {
 
 unsafe fn refresh_tray(hwnd:HWND,app:&mut App,action:u32)->bool{
     let size=tray_size();
-    if size==app.tray_size{return tray(hwnd,action,app.hook.is_some(),app.tray_icon());}
+    if size==app.tray_size{return tray(hwnd,action,app.hook.is_some(),app.tray_icon(),app.session_registered);}
     let mut active=SmallIcon::load(1,size);
     if active.handle.is_null(){active.handle=LoadIconW(null_mut(),IDI_APPLICATION);}
     let paused=SmallIcon::load(2,size);
     let old_active=std::mem::replace(&mut app.icon,active);
     let old_paused=std::mem::replace(&mut app.paused_icon,paused);
     app.tray_size=size;
-    let result=tray(hwnd,action,app.hook.is_some(),app.tray_icon());
+    let result=tray(hwnd,action,app.hook.is_some(),app.tray_icon(),app.session_registered);
     drop((old_active,old_paused));
     result
+}
+
+// The Shell may not be ready immediately after Explorer restarts. A lost
+// control surface must never leave inaccessible smoothing running. Try
+// modify/add, stop on persistent failure and retry only a bounded number
+// of times. No extra polling timer while the icon is healthy.
+unsafe fn recover_tray(hwnd: HWND, app: &mut App) {
+    if refresh_tray(hwnd, app, NIM_MODIFY) || refresh_tray(hwnd, app, NIM_ADD) {
+        app.tray_retries = 0;
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
+        return;
+    }
+    if app.hook.take().is_some() {
+        KillTimer(hwnd, 1);
+        save_settings(hwnd, app);
+        refresh_ui(app);
+    }
+    app.tray_retries = app.tray_retries.saturating_add(1);
+    if app.tray_retries >= TRAY_RETRY_LIMIT
+        || SetTimer(hwnd, TRAY_RETRY_TIMER, 1000, None) == 0
+    {
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
+        // Keep the terminal command in the outer mailbox, not the modal loop.
+        queue_event(hwnd, Event::Command(QUIT));
+        error(hwnd, "The notification icon could not be restored. Smoothing has stopped. Restart Clean Scroll after Explorer is available.");
+    }
 }
 
 unsafe fn refresh_ui(app: &App) {
@@ -204,6 +241,10 @@ unsafe fn show_menu(hwnd: HWND, active: bool, fine: bool, fluid: bool, speed: u3
 unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
     match command {
         TOGGLE => {
+            if app.hook.is_none() && app.tray_retries != 0 {
+                error(hwnd, "Smoothing cannot be enabled while the notification icon is unavailable.");
+                return;
+            }
             if app.hook.is_some() {
                 app.hook.take();
                 KillTimer(hwnd, 1);
@@ -220,7 +261,7 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
                     Err(e) => error(hwnd, &e),
                 }
             }
-            tray(hwnd, NIM_MODIFY, app.hook.is_some(), app.tray_icon());
+            recover_tray(hwnd, app);
             save_settings(hwnd, app);
         }
         FINE => { app.fine = !app.fine; WheelHook::set_pass_small_deltas(app.fine); save_settings(hwnd, app); }
@@ -259,6 +300,20 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
 // No App pointer is installed on the window. Even if a Win32 call pumps
 // messages, the callback cannot access App. Only the outer loop runs commands.
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // Lifecycle invalidation is atomic and immediate, even if a modal UI
+    // is pumping messages. It never mutates App or waits for a worker.
+    if msg == WM_POWERBROADCAST {
+        if let Some((reason, pause)) = session_gate::power(wp) {
+            WheelHook::lifecycle_transition(reason, pause);
+            return 1;
+        }
+    }
+    if msg == session_gate::WTS_MESSAGE {
+        if let Some((reason, pause)) = session_gate::session(wp) {
+            WheelHook::lifecycle_transition(reason, pause);
+        }
+        return 0;
+    }
     let event = match msg {
         TRAY_MESSAGE if lp as u32 == WM_LBUTTONUP => Event::OpenSettings,
         TRAY_MESSAGE if lp as u32 == WM_RBUTTONUP => Event::ShowMenu,
@@ -267,6 +322,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         ui::UI_COMMAND => Event::Command(wp as u32),
         WM_TIMER if wp == 1 => Event::Monitor,
         WM_TIMER if wp == 2 => Event::Save,
+        WM_TIMER if wp == TRAY_RETRY_TIMER => Event::TrayRetry,
         WM_DISPLAYCHANGE|WM_SETTINGCHANGE => Event::DisplaySettings,
         WM_CLOSE => Event::Command(QUIT),
         APP_WAKE => return 0,
@@ -314,8 +370,9 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             app.settings_dirty = true;
             if SetTimer(hwnd, 2, 500, None) == 0 { save_settings(hwnd, app); }
         }
-        Event::TaskbarCreated => { refresh_tray(hwnd,app,NIM_ADD); }
-        Event::DisplaySettings => { if app.tray_size!=tray_size(){refresh_tray(hwnd,app,NIM_MODIFY);} }
+        Event::TaskbarCreated => { recover_tray(hwnd,app); }
+        Event::DisplaySettings => { if app.tray_size!=tray_size() || app.tray_retries!=0 { recover_tray(hwnd,app); } }
+        Event::TrayRetry => { if app.tray_retries!=0 { recover_tray(hwnd,app); } }
         Event::Save => {
             KillTimer(hwnd, 2);
             if app.settings_dirty { save_settings(hwnd, app); }
@@ -327,7 +384,7 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
                 app.hook.take();
                 KillTimer(hwnd, 1);
                 save_settings(hwnd, app);
-                tray(hwnd, NIM_MODIFY, false, app.tray_icon());
+                recover_tray(hwnd, app);
                 refresh_ui(app);
                 error(hwnd, &format!("{message}\n\nSmoothing is disabled. Pending motion will not be replayed. You can try enabling smoothing again."));
             }
@@ -366,8 +423,12 @@ fn main() {
         TASKBAR_CREATED.with(|id| id.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr())));
         let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("Clean Scroll 0.27").as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { error(null_mut(), "Could not create the background window."); CloseHandle(mutex); return; }
-        let mut app = App::default();
+        // NOTIFY_FOR_THIS_SESSION (0). Failure is exposed in the tray text;
+        // the existing sampled-context and stale-frame guards still apply.
+        let session_registered = WTSRegisterSessionNotification(hwnd, 0) != 0;
+        let mut app = App { session_registered, ..App::default() };
         if !refresh_tray(hwnd,&mut app,NIM_ADD) {
+            if session_registered { WTSUnRegisterSessionNotification(hwnd); }
             MAILBOX.with(|m| m.borrow_mut().close());
             DestroyWindow(hwnd);
             CloseHandle(mutex);
@@ -432,12 +493,16 @@ fn main() {
         });
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
+        KillTimer(hwnd, TRAY_RETRY_TIMER);
         let save_error = if app.settings_dirty {
             preferences::save(settings_snapshot(&app)).err()
         } else { None };
         app.hook.take();
-        tray(hwnd, NIM_DELETE, false, app.icon.handle);
-        if IsWindow(hwnd) != 0 { DestroyWindow(hwnd); }
+        tray(hwnd, NIM_DELETE, false, app.icon.handle, app.session_registered);
+        if IsWindow(hwnd) != 0 {
+            if session_registered { WTSUnRegisterSessionNotification(hwnd); }
+            DestroyWindow(hwnd);
+        }
         CloseHandle(mutex);
         if mailbox_failed { error(null_mut(), "The application could not queue a window event safely. Smoothing has stopped."); }
         if let Some(message) = message_error { error(null_mut(), &message); }
