@@ -16,7 +16,7 @@ Use the portable ZIP to try it without installing. Extract it and run
 and adds a Start menu shortcut.
 
 The 0.27 preview targets Windows 10 and 11 (x64). Windows 10 testing is partial;
-Windows 11 client testing is still pending. Both packages are unsigned, so
+Windows 11 client testing is still pending. The installer also permits x64 emulation on Windows 11 ARM64; ARM64 is not qualified. The application does not support 32-bit Windows. Both packages are unsigned, so
 SmartScreen may warn. Download from this repository and check the SHA-256
 checksums in the release.
 

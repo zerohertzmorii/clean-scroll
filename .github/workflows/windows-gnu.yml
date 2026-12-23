@@ -65,6 +65,11 @@ jobs:
           node scripts/generate-icons.mjs --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Compile foreground wheel receiver
+        if: matrix.revision == 'candidate'
+        shell: powershell
+        run: ./scripts/receive-wheel.ps1 -CompileOnly
+
       - name: Run existing non-ignored tests
         shell: pwsh
         run: |

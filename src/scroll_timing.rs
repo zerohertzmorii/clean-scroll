@@ -157,6 +157,41 @@ mod tests {
     }
 
     #[test]
+    fn seeded_mixed_impulses_preserve_signed_distance() {
+        for fluid in [false, true] {
+            for seed in 1u64..=64 {
+                let mut rng = seed;
+                let mut next = || {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (rng >> 32) as u32
+                };
+                let mut timeline = Timeline::new(fluid);
+                let mut at = Instant::now();
+                let mut expected = [0i64; 2];
+                let mut emitted = [0i64; 2];
+                for _ in 0..256 {
+                    let horizontal = next() % 2 == 0;
+                    let delta = (next() % 481) as i32 - 240;
+                    let options = Options {
+                        speed: 50 + next() % 151,
+                        smoothing: 40 + next() % 361,
+                    };
+                    let axis = usize::from(horizontal);
+                    expected[axis] += i64::from(delta) * i64::from(options.speed);
+                    let event = Impulse { at, horizontal, delta, options };
+                    at += Duration::from_millis(u64::from(1 + next() % 45));
+                    let (v,h) = timeline.frame(&[event], at, options);
+                    emitted[0] += i64::from(v) * 100;
+                    emitted[1] += i64::from(h) * 100;
+                    let (rv,rh) = timeline.remaining();
+                    assert_eq!(expected[0], emitted[0] + (rv*100.0).round() as i64, "seed {seed}, vertical");
+                    assert_eq!(expected[1], emitted[1] + (rh*100.0).round() as i64, "seed {seed}, horizontal");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn early_wakes_and_delayed_frames_do_not_move_or_catch_up_deadlines() {
         let t = Instant::now();
         let mut cadence = Cadence::default();

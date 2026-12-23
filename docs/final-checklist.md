@@ -16,26 +16,26 @@ Server 2022 and 2025) applies to the base only, not subsequent commits.
 | CS-04 | Hook reliability | PARTIAL: local-health vs actual registration kept distinct; silent OS removal cannot be detected reliably. Physical high-load and recovery tests remain blocked. |
 | CS-05 | Power/session transitions | IMPLEMENTED/UNVERIFIED: separate atomic pause reasons, epoch invalidation, WTS registration and power notifications. Unit tests added; actual suspend/lock/device tests pending. |
 | CS-06 | Tray recovery | IMPLEMENTED/UNVERIFIED: modify/add recovery, bounded retry and fail-safe stop/exit. Explorer restart and failure behavior need Windows validation. |
-| CS-07 | Native UI | OPEN |
-| CS-08 | Installer/autostart | OPEN |
-| CS-09 | Compatibility boundaries | OPEN |
-| CS-10 | Comparative resource benchmarks | OPEN |
-| CS-11 | Frame scheduling | OPEN |
-| CS-12 | Hook hot path | OPEN |
-| CS-13 | Classic and Fluid | OPEN |
-| CS-14 | Idle optimization | OPEN |
-| CS-15 | Regression tests | OPEN |
-| CS-16 | Long-term stability | OPEN |
-| CS-17 | Per-app exclusions | OPEN |
-| CS-18 | Per-app profiles | OPEN |
-| CS-19 | Scroll preview | OPEN |
-| CS-20 | Faster operation | OPEN |
-| CS-21 | Local diagnostics | OPEN |
-| CS-22 | CI quality | OPEN |
-| CS-23 | Build reproducibility | OPEN |
-| CS-24 | Update/migration | OPEN |
-| CS-25 | Distribution trust | OPEN |
-| CS-26 | Stable release | BLOCKED pending all mandatory gates. No publication authorized by this record. |
+| CS-07 | Native UI | BLOCKED: hosted UIA and 100-cycle base evidence exists; physical DPI, screen reader and high contrast remain untested. |
+| CS-08 | Installer/autostart | BLOCKED: previous installer smoke evidence exists; normal-user UAC and real sign-in require a client. |
+| CS-09 | Compatibility boundaries | DOCUMENTED: ARM64 emulation is permitted by installer but unqualified; x86 unsupported; client matrix remains open. |
+| CS-10 | Comparative resource benchmarks | PREPARED: existing resource collector and new receiver; comparable physical runs not executed. |
+| CS-11 | Frame scheduling | DEFERRED pending measured first-delivery/jitter; existing 8/12/17 ms model comparison retained. |
+| CS-12 | Hook hot path | BLOCKED: ETW traces of active physical input required; no speculative hot-path rewrite. |
+| CS-13 | Classic and Fluid | PARTIAL: deterministic curve harness retained; perception and real delivery untested. |
+| CS-14 | Idle optimization | BLOCKED: no comparable client wakeup/CPU measurements; no timer tuning without evidence. |
+| CS-15 | Regression tests | IMPLEMENTED/UNVERIFIED: seeded mixed-axis, speed, smoothing and interval distance regression added. |
+| CS-16 | Long-term stability | BLOCKED: multi-hour client and equivalent lifecycle measurements not executed. |
+| CS-17 | Per-app exclusions | OPEN: real compatibility matrix needed to establish exclusion requirements; no feature implemented. |
+| CS-18 | Per-app profiles | DEFERRED: dependent on CS-17 and demonstrated demand. |
+| CS-19 | Scroll preview | OPEN: no interactive preview implemented. |
+| CS-20 | Faster operation | PARTIAL: tray recovery improved; second-launch activation and keyboard tray protocol not implemented. |
+| CS-21 | Local diagnostics | PARTIAL: local foreground receiver and session-registration status; no general diagnostic export. |
+| CS-22 | CI quality | PARTIAL: receiver compilation added to existing Windows workflow; Clippy, format, dependency and PR gates remain open. |
+| CS-23 | Build reproducibility | PARTIAL: existing pinned Rust and artifact identity retained; linker/installer reproducibility not established. |
+| CS-24 | Update/migration | OPEN: upgrade/migration mechanism not implemented; existing ownership checks retained. |
+| CS-25 | Distribution trust | OPEN: existing unsigned checksum distribution retained; no paid signing or trust claim. |
+| CS-26 | Stable release | BLOCKED: client qualification and regression gates unresolved. No stable publication. |
 
 See [client acceptance](windows-client-acceptance.md). Raw client evidence
 must stay private. No paid services, driver installation or elevation changes.
