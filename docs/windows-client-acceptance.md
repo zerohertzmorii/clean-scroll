@@ -179,6 +179,34 @@ test is still a native acceptance requirement, not provided by the resource
 collector. See [injected flags](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-msllhookstruct)
 and [SendInput's integrity limits](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput).
 
+
+### Manual instrumented wheel receiver (candidate tool)
+
+`scripts/receive-wheel.ps1` is a bounded, foreground-only Windows PowerShell
+5.1 receiver. It requests normal foreground Raw Input (no background input
+sink) and separately records wheel messages delivered to its own window. It
+records only axis, signed delta, QPC-derived message-receipt ticks and focus;
+no device identifiers, mouse coordinates, other buttons or window titles.
+It never injects input or changes Clean Scroll settings. Use a private, new
+output path and keep the raw report outside the repository.
+
+```powershell
+.\scripts\receive-wheel.ps1 -DurationSeconds 60 -OutputPath '.\measurements\wheel-run-01.json'
+```
+
+Start with smoothing disabled and isolated physical notches with long pauses.
+Verify Raw Input coverage, signs and sums against delivered messages before
+using the receiver with smoothing enabled. Repeat each axis and profile at
+identical settings. Only pair clearly isolated, uniquely matched gestures;
+Raw Input and wheel-message notification order is not a guaranteed sensor
+clock. Negative or ambiguous differences, missing raw observations, focus
+changes, truncation or registration/read errors are inconclusive, not passes.
+Report first-delivery difference and intervals separately, never sensor or
+visible-display latency. Bursts, modifiers and inactive-window behavior need
+separate observations; do not infer them from an isolated-notch trace. The
+receiver itself requires compilation and Windows client qualification before
+its reports can be accepted.
+
 ## Functional acceptance record
 
 For each row, record `passed`, `failed`, `not executed` or `out of scope`, with
