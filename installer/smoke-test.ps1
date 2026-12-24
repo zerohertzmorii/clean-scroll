@@ -12,6 +12,8 @@ $legacyKey = Join-Path $uninstallRoot 'CleanScroll-0.26_is1'
 $currentKey = Join-Path $uninstallRoot 'CleanScroll-0.27_is1'
 $legacyOwned = $false
 $legacySnapshot = $null
+$settingsKey = 'HKCU:\Software\CleanScroll'
+$settingsSnapshot = $null
 $root = Join-Path $env:RUNNER_TEMP ("clean-scroll-installer-" + [guid]::NewGuid().ToString('N'))
 $own = Join-Path $root 'own'
 $other = Join-Path $root 'foreign'
@@ -38,6 +40,7 @@ function RegistrySnapshot([string]$Path) {
     return ($values | ConvertTo-Json -Compress -Depth 4)
 }
 function Assert-Legacy {
+    if ((RegistrySnapshot $settingsKey) -cne $settingsSnapshot) { throw 'Shared SettingsV1 changed.' }
     if ((RegistrySnapshot $legacyKey) -cne $legacySnapshot) { throw 'Legacy registration changed.' }
     if ((Get-FileHash -LiteralPath (Join-Path $legacy 'sentinel.txt') -Algorithm SHA256).Hash -cne $legacyHash) {
         throw 'Legacy file changed.'
@@ -85,13 +88,18 @@ function Uninstall-Test([string]$Dir) {
         throw 'Autostart cleanup did not report success.'
     }
 }
-if ($null -ne (Read-Entry) -or (Test-Path -LiteralPath $legacyKey) -or (Test-Path -LiteralPath $currentKey)) {
+if ($null -ne (Read-Entry) -or (Test-Path -LiteralPath $legacyKey) -or (Test-Path -LiteralPath $currentKey) -or (Test-Path -LiteralPath $settingsKey)) {
     throw 'Preexisting Clean Scroll state; refusing to alter it.'
 }
 New-Item -ItemType Directory -Path $root | Out-Null
 if (!(Test-Path $runPath)) { New-Item -Path $runPath -Force | Out-Null }
 $ownValue = '"' + (Join-Path $own 'Clean Scroll.exe') + '"'
 try {
+    # Exact shared SettingsV1 fixture: version 1, disabled, fine on,
+    # Fluid selected, speed 125%, smoothing 180 ms. No running app.
+    New-Item -Path $settingsKey | Out-Null
+    New-ItemProperty -LiteralPath $settingsKey -Name SettingsV1 -PropertyType Binary -Value ([byte[]](1,0,1,1,125,0,180,0)) | Out-Null
+    $settingsSnapshot = RegistrySnapshot $settingsKey
     # Synthetic legacy registration and file, not a second actual installed build.
     if (!(Test-Path -LiteralPath $uninstallRoot)) { New-Item -Path $uninstallRoot -Force | Out-Null }
     New-Item -ItemType Directory -Path $legacy | Out-Null
@@ -125,8 +133,15 @@ try {
     New-ItemProperty -LiteralPath $runPath -Name $name -PropertyType String -Value $foreignValue | Out-Null
     Uninstall-Test $other
     if ((Read-Entry) -cne $foreignValue) { throw 'Foreign Run entry changed.' }
+    Assert-Legacy
+    Write-Host 'SettingsV1 bytes preserved across installation, refusal and uninstallation.'
     Write-Host 'Installer smoke test passed: version isolation with synthetic legacy record, duplicate and occupied destination refusal, own entry removed; foreign entry preserved.'
 } finally {
+    if ($null -ne $settingsSnapshot -and (Test-Path -LiteralPath $settingsKey)) {
+        if ((RegistrySnapshot $settingsKey) -ceq $settingsSnapshot -and @(Get-ChildItem -LiteralPath $settingsKey).Count -eq 0) {
+            Remove-Item -LiteralPath $settingsKey
+        } else { Write-Warning 'Settings fixture changed; preserving it for diagnosis.' }
+    }
     $existing = Read-Entry
     if ($existing -ceq $ownValue -or $existing -ceq $foreignValue) {
         Remove-ItemProperty -LiteralPath $runPath -Name $name
