@@ -50,7 +50,7 @@ mod tests {
                         assert!(p.frames > 0 && p.frames <= MAX_FRAMES);
                         assert!(p.samples[..p.frames].windows(2).all(|pair| pair[0] <= pair[1]));
                         assert!(p.first_ms >= interval && p.last_ms >= p.first_ms);
-                        assert!(p.last_ms <= smoothing * if fluid { 1 } else { 3 } + interval);
+                        assert!(p.last_ms <= smoothing * (if fluid { 1 } else { 3 }) + interval);
                     }
                 }
             }

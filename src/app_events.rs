@@ -29,7 +29,7 @@ pub(crate) fn tray_event(version4:bool,wp:usize,lp:isize)->Option<Event> {
         lp as u32
     };
     match (version4,code) {
-        (true,0x0400|0x0401) | (false,0x0202) => Some(Event::OpenSettings),
+        (true,0x0400|0x0401|0x0202) | (false,0x0202) => Some(Event::OpenSettings),
         (true,0x007b) | (false,0x0205) => Some(Event::ShowMenu),
         _=>None,
     }
@@ -56,7 +56,7 @@ impl Mailbox {
 
         // Repeated timers or shell restarts can arrive while a modal window
         // pumps messages. One pending notification of each type is sufficient.
-        if matches!(event, Event::Monitor | Event::Save | Event::TaskbarCreated | Event::DisplaySettings | Event::TrayRetry)
+        if matches!(event, Event::OpenSettings | Event::Monitor | Event::Save | Event::TaskbarCreated | Event::DisplaySettings | Event::TrayRetry)
             && self.queue.contains(&event)
         {
             return Push::Queued;
@@ -108,7 +108,7 @@ mod tests {
             assert_eq!(tray_event(true,0,0x20000|code),None);
         }
         assert_eq!(tray_event(true,0,0x1007b),Some(Event::ShowMenu));
-        assert_eq!(tray_event(true,1,0x10202),None);
+        assert_eq!(tray_event(true,1,0x10202),Some(Event::OpenSettings));
         assert_eq!(tray_event(false,1,0x0202),Some(Event::OpenSettings));
         assert_eq!(tray_event(false,1,0x0205),Some(Event::ShowMenu));
         assert_eq!(tray_event(false,2,0x0205),None);
