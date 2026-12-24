@@ -97,3 +97,5 @@ recipient processes must be identified, and exclusions/conflicting rules
 pass through. Newly encountered processes may pass through until the
 existing one-second monitor resolves them. No process names, paths or wheel
 events are recorded or transmitted. The preview represents global settings.
+
+On the development branch, a second launch of 0.27 asks the existing 0.27 instance to open settings. The tray supports keyboard activation where the Shell accepts notification protocol v4. **Local diagnostics** in the tray menu displays signed queue totals and local status on demand; use Ctrl+C to copy the dialog. No logs, window names, process paths or input histories are written.

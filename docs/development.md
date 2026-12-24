@@ -131,3 +131,5 @@ exclusion fail open and invalidate pending motion. Numeric overrides are
 sampled at admission and checked at frames. Window and OS insertion remain
 best effort, not an atomic target guarantee. Generation CAS rejects events
 sampled before an invalidation, including pause/resume boundaries.
+
+Notification protocol v4 is requested after adding the icon, with legacy fallback. The callback validates icon ID and event type; keyboard and pointer selection open settings. The context menu uses the icon rectangle rather than undefined v4 context-menu coordinates. Second launch only posts the existing open-settings event to a matching 0.27 tray window; no cross-version control or additional IPC server. Diagnostics are a read-only, on-demand snapshot with signed ledger totals, not a proof of hook registration or physical delivery.

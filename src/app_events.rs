@@ -17,6 +17,24 @@ pub(crate) enum Event {
     TrayRetry,
 }
 
+// NOTIFYICONDATA v4 packs the icon ID into HIWORD(lParam). Older
+// protocol versions use wParam for the ID. Do not execute arbitrary
+// notification payloads as application commands.
+pub(crate) fn tray_event(version4:bool,wp:usize,lp:isize)->Option<Event> {
+    let code=if version4 {
+        if ((lp as usize>>16)&0xffff)!=1 {return None;}
+        lp as u32&0xffff
+    } else {
+        if wp!=1 {return None;}
+        lp as u32
+    };
+    match (version4,code) {
+        (true,0x0400|0x0401) | (false,0x0202) => Some(Event::OpenSettings),
+        (true,0x007b) | (false,0x0205) => Some(Event::ShowMenu),
+        _=>None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Push {
     Wake,
@@ -82,6 +100,20 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_protocol_selects_only_our_icon_and_expected_events() {
+        for code in [0x0400,0x0401] {
+            assert_eq!(tray_event(true,0,0x10000|code),Some(Event::OpenSettings));
+            assert_eq!(tray_event(true,0,0x20000|code),None);
+        }
+        assert_eq!(tray_event(true,0,0x1007b),Some(Event::ShowMenu));
+        assert_eq!(tray_event(true,1,0x10202),None);
+        assert_eq!(tray_event(false,1,0x0202),Some(Event::OpenSettings));
+        assert_eq!(tray_event(false,1,0x0205),Some(Event::ShowMenu));
+        assert_eq!(tray_event(false,2,0x0205),None);
+        assert_eq!(tray_event(false,1,0x0111),None);
+    }
 
     #[test]
     fn only_empty_to_nonempty_needs_wake() {

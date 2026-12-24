@@ -247,6 +247,9 @@ impl WheelHook {
         LIFECYCLE.transition(reason, pause, || PENDING.invalidate());
     }
 
+    pub(crate) fn lifecycle_paused()->bool { LIFECYCLE.paused() }
+    pub(crate) fn local_diagnostics()->String { PENDING.diagnostics() }
+
     pub(crate) fn refresh_app_policy() {
         if crate::app_policy::enabled() { crate::app_policy::refresh(current_context()); }
     }

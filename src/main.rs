@@ -17,11 +17,11 @@ mod wheel_hook;
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use app_events::{Event, Mailbox, Push};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
-use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
+use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, Shell_NotifyIconGetRect, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIF_SHOWTIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIM_SETFOCUS, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use wheel_hook::WheelHook;
@@ -35,6 +35,8 @@ const TRAY_RETRY_LIMIT: u8 = 5;
 thread_local! {
     static MAILBOX: RefCell<Mailbox> = RefCell::new(Mailbox::default());
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static TRAY_V4: Cell<bool> = const { Cell::new(false) };
+    static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
 // A wake message also releases GetMessage when the event originated in a
@@ -59,6 +61,7 @@ const QUIT: u32 = 103;
 const PROFILE: u32 = 104;
 const PROFILE_CLASSIC: u32 = 105;
 const PROFILE_FLUID: u32 = 106;
+const DIAGNOSTICS: u32 = 107;
 const SPEED_75: u32 = 110;
 const SPEED_100: u32 = 111;
 const SPEED_150: u32 = 112;
@@ -139,7 +142,7 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON, session_regis
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
     data.uID = 1;
-    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = TRAY_MESSAGE;
     data.hIcon = icon;
     let text = wide(match (active, session_registered) {
@@ -150,7 +153,12 @@ unsafe fn tray(hwnd: HWND, action: u32, active: bool, icon: HICON, session_regis
     });
     let n = text.len().min(data.szTip.len());
     data.szTip[..n].copy_from_slice(&text[..n]);
-    Shell_NotifyIconW(action, &data) != 0
+    let success=Shell_NotifyIconW(action, &data)!=0;
+    if success && (action==NIM_ADD || (action==NIM_MODIFY && !TRAY_V4.with(Cell::get))) {
+        data.Anonymous.uVersion=NOTIFYICON_VERSION_4;
+        TRAY_V4.with(|v|v.set(Shell_NotifyIconW(NIM_SETVERSION,&data)!=0));
+    }
+    success
 }
 
 unsafe fn refresh_tray(hwnd:HWND,app:&mut App,action:u32)->bool{
@@ -231,13 +239,27 @@ unsafe fn show_menu(hwnd: HWND, active: bool, fine: bool, fluid: bool, speed: u3
         Ok(autostart::Status::StaleKnown) => item(menu, AUTOSTART, "Repair old autostart...", false),
         _ => { AppendMenuW(menu, MF_STRING | MF_GRAYED, AUTOSTART as usize, wide("Autostart unavailable").as_ptr()); },
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    item(menu, DIAGNOSTICS, "Local diagnostics...", false);
     item(menu, QUIT, "Exit", false);
     let mut point = POINT::default();
-    GetCursorPos(&mut point);
+    let mut identifier:NOTIFYICONIDENTIFIER=std::mem::zeroed();
+    identifier.cbSize=std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32;
+    identifier.hWnd=hwnd;identifier.uID=1;
+    let mut bounds=RECT::default();
+    // WM_CONTEXTMENU coordinates are not guaranteed in the v4 callback.
+    if Shell_NotifyIconGetRect(&identifier,&mut bounds)==0 {
+        point.x=bounds.left+(bounds.right-bounds.left)/2;
+        point.y=bounds.top+(bounds.bottom-bounds.top)/2;
+    } else {GetCursorPos(&mut point);}
     SetForegroundWindow(hwnd);
     let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, null()) as u32;
     DestroyMenu(menu);
     PostMessageW(hwnd, WM_NULL, 0, 0);
+    let mut data:NOTIFYICONDATAW=std::mem::zeroed();
+    data.cbSize=std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd=hwnd;data.uID=1;
+    Shell_NotifyIconW(NIM_SETFOCUS,&data);
     command
 }
 
@@ -271,6 +293,24 @@ unsafe fn handle_command(hwnd: HWND, app: &mut App, command: u32) {
         PROFILE | PROFILE_CLASSIC | PROFILE_FLUID if app.hook.is_none() => {
             let fluid = match command { PROFILE_CLASSIC => false, PROFILE_FLUID => true, _ => !app.fluid };
             if app.fluid != fluid { app.fluid = fluid; save_settings(hwnd, app); }
+        }
+        DIAGNOSTICS => {
+            let hook=match app.hook.as_ref() {
+                Some(hook)=>hook.failure_message().unwrap_or("Local threads healthy (OS hook registration not proven)"),
+                None=>"Smoothing disabled",
+            };
+            let auto=match autostart::status() {
+                Ok(autostart::Status::Absent)=>"Off",
+                Ok(autostart::Status::Current)=>"Owned by this version",
+                Ok(autostart::Status::StaleKnown)=>"Missing legacy target",
+                Ok(autostart::Status::Foreign)=>"Other owner",
+                Err(_)=>"Unavailable",
+            };
+            let report=format!("Clean Scroll {}\nHook: {hook}\nSession notifications: {}\nLifecycle paused: {}\nSpeed: {}% | Smoothing: {} ms | Profile: {}\nFine step pass-through: {}\nApp rules loaded: {}\nAutostart: {auto}\n\n{}\n\nModel/queue counters are not screen displacement.\nCtrl+C copies this dialog. No data is sent.",
+                env!("CARGO_PKG_VERSION"),app.session_registered,WheelHook::lifecycle_paused(),
+                app.speed,app.smoothing,if app.fluid{"Fluid"}else{"Classic"},app.fine,
+                crate::app_policy::rule_count(),WheelHook::local_diagnostics());
+            MessageBoxW(hwnd,wide(&report).as_ptr(),wide("Clean Scroll - local diagnostics").as_ptr(),MB_OK|MB_ICONINFORMATION);
         }
         AUTOSTART => match autostart::status() {
             Ok(autostart::Status::Absent) => { if let Err(e) = autostart::set(true) { error(hwnd, &e); } },
@@ -318,8 +358,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return 0;
     }
     let event = match msg {
-        TRAY_MESSAGE if lp as u32 == WM_LBUTTONUP => Event::OpenSettings,
-        TRAY_MESSAGE if lp as u32 == WM_RBUTTONUP => Event::ShowMenu,
+        TRAY_MESSAGE => {
+            let Some(event)=app_events::tray_event(TRAY_V4.with(Cell::get),wp,lp) else{return 0;};
+            if event==Event::ShowMenu && MENU_OPEN.with(Cell::get){return 0;}
+            event
+        }
         OPEN_SETTINGS => Event::OpenSettings,
         ui::UI_VALUE => Event::Value(wp as u32, lp as u32),
         ui::UI_COMMAND => Event::Command(wp as u32),
@@ -353,7 +396,9 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             Err(message) => error(hwnd, message),
         },
         Event::ShowMenu => {
+            MENU_OPEN.with(|open|open.set(true));
             let command = show_menu(hwnd, app.hook.is_some(), app.fine, app.fluid, app.speed, app.smoothing);
+            MENU_OPEN.with(|open|open.set(false));
             // Notifications that arrived while the menu was open precede the
             // selected command in the mailbox.
             if command != 0 { queue_event(hwnd, Event::Command(command)); }
@@ -410,7 +455,12 @@ fn main() {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             CloseHandle(mutex);
             if cleanup { std::process::exit(2); }
-            MessageBoxW(null_mut(), wide("Clean Scroll is already running in the notification area. Exit the other version first.").as_ptr(), wide("Clean Scroll 0.27").as_ptr(), MB_OK);
+            // The common mutex also covers older versions. Only the matching
+            // 0.27 tray window receives the existing open-settings message;
+            // this is not a mechanism for sending arbitrary commands.
+            let existing=FindWindowW(wide("CleanScrollTrayWindow01").as_ptr(),wide("Clean Scroll 0.27").as_ptr());
+            if !existing.is_null() && PostMessageW(existing,OPEN_SETTINGS,0,0)!=0 {return;}
+            MessageBoxW(null_mut(), wide("Clean Scroll is already running in the notification area. Use its icon, or exit the other version first.").as_ptr(), wide("Clean Scroll 0.27").as_ptr(), MB_OK);
             return;
         }
         // Explicit uninstaller maintenance mode: no window, hook, tray,

@@ -135,6 +135,13 @@ impl Budget {
         self.worker_abs = Distance::ZERO;
     }
 
+    pub(crate) fn diagnostics(&self) -> String {
+        let line=|name:&str,d:Distance|format!("{name}: V={} H={}",d.v,d.h);
+        [line("Accepted",self.accepted),line("Inserted",self.inserted),
+         line("Cancelled",self.cancelled),line("Uncertain",self.uncertain),
+         line("Fault",self.fault),line("Queued",self.queued),line("Worker residual",self.worker)].join("\n")
+    }
+
     #[cfg(test)]
     pub(crate) fn balanced(&self) -> bool {
         self.accepted == self.inserted + self.cancelled + self.uncertain

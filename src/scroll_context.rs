@@ -134,6 +134,14 @@ impl ContextQueue {
         false
     }
 
+    pub(crate) fn diagnostics(&self) -> String {
+        match self.pending.try_lock() {
+            Ok(pending)=>format!("Signed distance (1/100 wheel unit; V/H):\n{}\nOverload rejections: {}",
+                pending.budget.diagnostics(),self.overloads.load(Ordering::Relaxed)),
+            Err(_)=>"Queue snapshot busy or unavailable. Retry diagnostics.".to_owned(),
+        }
+    }
+
     pub(crate) fn settle_frame(&self, s: Settlement) -> bool {
         self.pending.lock().unwrap_or_else(|p| p.into_inner()).budget.settle(s)
     }
@@ -257,6 +265,32 @@ mod tests {
     use super::*;
     fn context(id: usize) -> Context {
         Context { foreground: id, hovered: id + 1, focus: id + 2, capture: 0 }
+    }
+
+    #[test]
+    fn repeated_context_switch_and_settlement_workload() {
+        let q=ContextQueue::new();
+        q.reset();
+        let mut scratch=Vec::with_capacity(MAX_EVENTS);
+        for i in 0..4096 {
+            let id=i%13+1;
+            assert!(q.offer(Some(context(id)),Some((false,120))));
+            assert!(q.offer(Some(context(id)),Some((true,-120))));
+            let (batch,_)=q.drain_into(&mut scratch);
+            assert_eq!(batch.count,2);
+            let settlement=match i%4 {
+                0=>Settlement{inserted:batch.scaled,..Settlement::default()},
+                1=>{q.invalidate();Settlement{cancelled:batch.scaled,..Settlement::default()}},
+                2=>{q.invalidate();Settlement{uncertain:batch.scaled,..Settlement::default()}},
+                _=>Settlement{retained:batch.scaled,..Settlement::default()},
+            };
+            assert!(q.settle_frame(settlement));
+            if i%4==3 {assert!(q.settle_frame(Settlement{cancelled:batch.scaled,..Settlement::default()}));}
+            assert!(q.pending.lock().unwrap().budget.balanced());
+            assert!(scratch.capacity()>=MAX_EVENTS && scratch.capacity()<=MAX_EVENTS*2);
+        }
+        q.stopped(false);
+        assert!(q.pending.lock().unwrap().budget.balanced());
     }
 
     #[test]

@@ -15,7 +15,7 @@ Server 2022 and 2025) applies to the base only, not subsequent commits.
 | CS-03 | Application compatibility | BLOCKED: real application/device matrix unavailable; existing client acceptance procedure remains mandatory. |
 | CS-04 | Hook reliability | PARTIAL: stale sampled generations rejected by CAS admission; silent hook removal remains unobservable. |
 | CS-05 | Power/session transitions | IMPLEMENTED/UNVERIFIED: pause bits plus generation-checked admission; physical transitions waived for this development pass. |
-| CS-06 | Tray recovery | IMPLEMENTED/UNVERIFIED: modify/add recovery, bounded retry and fail-safe stop/exit. Explorer restart and failure behavior need Windows validation. |
+| CS-06 | Tray recovery | IMPLEMENTED/UNVERIFIED: bounded recovery, version negotiation and fail-safe stop; physical Explorer restart waived. |
 | CS-07 | Native UI | BLOCKED: hosted UIA and 100-cycle base evidence exists; physical DPI, screen reader and high contrast remain untested. |
 | CS-08 | Installer/autostart | BLOCKED: previous installer smoke evidence exists; normal-user UAC and real sign-in require a client. |
 | CS-09 | Compatibility boundaries | DOCUMENTED: ARM64 emulation is permitted by installer but unqualified; x86 unsupported; client matrix remains open. |
@@ -25,12 +25,12 @@ Server 2022 and 2025) applies to the base only, not subsequent commits.
 | CS-13 | Classic and Fluid | IMPLEMENTED/UNVERIFIED: cumulative one-notch preview and shared model checks; no subjective display claim. |
 | CS-14 | Idle optimization | BLOCKED: no comparable client wakeup/CPU measurements; no timer tuning without evidence. |
 | CS-15 | Regression tests | IMPLEMENTED/UNVERIFIED: headless production-module harness plus seeded coverage. |
-| CS-16 | Long-term stability | BLOCKED: multi-hour client and equivalent lifecycle measurements not executed. |
+| CS-16 | Long-term stability | IMPLEMENTED/UNVERIFIED: 4096 context/settlement cycles on actual queue and budget modules; no wall-clock leak claim. |
 | CS-17 | Per-app exclusions | IMPLEMENTED/UNVERIFIED: optional bounded exact executable exclusions, fail-open unknown/ambiguous recipients. |
 | CS-18 | Per-app profiles | IMPLEMENTED/UNVERIFIED: per-executable speed/smoothing overrides; global Classic/Fluid choice retained. |
 | CS-19 | Scroll preview | IMPLEMENTED/UNVERIFIED: event-driven curve updates in settings, production interpolation, no timer or input injection. |
-| CS-20 | Faster operation | PARTIAL: tray recovery improved; second-launch activation and keyboard tray protocol not implemented. |
-| CS-21 | Local diagnostics | PARTIAL: local foreground receiver and session-registration status; no general diagnostic export. |
+| CS-20 | Faster operation | IMPLEMENTED/UNVERIFIED: version-4 keyboard tray handling, bounded fallback, and second-launch settings activation. |
+| CS-21 | Local diagnostics | IMPLEMENTED/UNVERIFIED: on-demand local diagnostics including hook/lifecycle, rules, autostart and signed ledger snapshot; no telemetry. |
 | CS-22 | CI quality | PARTIAL: headless PR/push checks, pinned compiler, no Windows or input dependencies. Windows lint and reproducibility remain. |
 | CS-23 | Build reproducibility | PARTIAL: existing pinned Rust and artifact identity retained; linker/installer reproducibility not established. |
 | CS-24 | Update/migration | OPEN: upgrade/migration mechanism not implemented; existing ownership checks retained. |
