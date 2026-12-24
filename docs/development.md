@@ -133,3 +133,7 @@ best effort, not an atomic target guarantee. Generation CAS rejects events
 sampled before an invalidation, including pause/resume boundaries.
 
 Notification protocol v4 is requested after adding the icon, with legacy fallback. The callback validates icon ID and event type; keyboard and pointer selection open settings. The context menu uses the icon rectangle rather than undefined v4 context-menu coordinates. Second launch only posts the existing open-settings event to a matching 0.27 tray window; no cross-version control or additional IPC server. Diagnostics are a read-only, on-demand snapshot with signed ledger totals, not a proof of hook registration or physical delivery.
+
+## Native capture rendering
+
+Explicit WM_PRINT/WM_PRINTCLIENT control requests use the same drawing functions as on-screen owner-draw notifications; native input and accessibility handling remain unchanged. No externally supplied structure pointer is accepted by the new print path. The parent scene handles WM_PRINTCLIENT, and subclass callbacks are removed on destruction. The hosted native lifetime test checks non-uniform painted pixels on private memory DCs. The capture helper retains rejected full-content images and tries the default PrintWindow mode within the same deadline and criteria. This is not a physical display test.

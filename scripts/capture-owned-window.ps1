@@ -67,9 +67,9 @@ namespace CleanScroll {
             if (!IsWindowVisible(window) || !GetWindowRect(window, out r)) throw new InvalidOperationException("Window is not visible.");
             return r;
         }
-        public static bool Render(IntPtr window, uint processId, IntPtr hdc) {
+        public static bool Render(IntPtr window, uint processId, IntPtr hdc, uint flags) {
             Own(window, processId);
-            return PrintWindow(window, hdc, 2);
+            return PrintWindow(window, hdc, flags);
         }
 
     }
@@ -82,8 +82,9 @@ namespace CleanScroll {
     $previousDpi=[CleanScroll.CaptureWindow]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
     if ($previousDpi -eq [IntPtr]::Zero) { throw 'Could not establish physical, per-monitor screenshot coordinates.' }
     try {
-        # A rejected PrintWindow capture is retained as evidence. Retry once,
-        # within the supervisor's original deadline, without changing the app.
+        # Retain rejected captures. Try the full-content request first, then
+        # the documented default PrintWindow mode. Both must meet the same
+        # owned-window geometry and non-uniform-control criteria.
         for ($attempt=1; $attempt -le 2; $attempt++) {
             $bounds=[CleanScroll.CaptureWindow]::Bounds($window,$TargetProcessId)
             $width=$bounds.Right-$bounds.Left
@@ -95,7 +96,8 @@ namespace CleanScroll {
                 try {
                     $graphics.Clear([Drawing.Color]::FromArgb(219,17,212))
                     $dc=$graphics.GetHdc()
-                    try { if (![CleanScroll.CaptureWindow]::Render($window,$TargetProcessId,$dc)) { throw 'PrintWindow failed.' } }
+                    $flags = if ($attempt -eq 1) { [uint32]2 } else { [uint32]0 }
+                    try { if (![CleanScroll.CaptureWindow]::Render($window,$TargetProcessId,$dc,$flags)) { throw "PrintWindow failed (flags=$flags)." } }
                     finally { $graphics.ReleaseHdc($dc) }
                     $colors=[Collections.Generic.HashSet[int]]::new()
                     for ($y=0;$y -lt $height;$y+=8) {
@@ -136,10 +138,10 @@ namespace CleanScroll {
                     try { $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png) }
                     finally { $stream.Dispose() }
                     if ($valid) {
-                        Write-Host "Capture attempt $attempt passed: $($controlIds.Count) controls inside $($width)x$($height)."
+                        Write-Host "Capture attempt $attempt passed (flags=$flags): $($controlIds.Count) controls inside $($width)x$($height)."
                         break
                     }
-                    Write-Warning "Capture attempt $attempt incomplete. Uniform controls: $($blank -join ','); sampled colors: $($colors.Count)."
+                    Write-Warning "Capture attempt $attempt incomplete (flags=$flags). Uniform controls: $($blank -join ','); sampled colors: $($colors.Count)."
                     if ($attempt -eq 2) { throw 'Both owned-window capture attempts were incomplete.' }
                 } finally { $graphics.Dispose() }
             } finally { $bitmap.Dispose() }

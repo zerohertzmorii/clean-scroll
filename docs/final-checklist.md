@@ -13,7 +13,7 @@ Physical client acceptance is waived for this development iteration, never recor
 | CS-04 | Hook reliability | IMPLEMENTED: generation-checked admission; silent OS removal remains unobservable. |
 | CS-05 | Power/session transitions | IMPLEMENTED: independent pause bits, WTS/power events and epoch guards. |
 | CS-06 | Tray recovery | IMPLEMENTED: bounded tray recovery, keyboard protocol and fail-safe stop. |
-| CS-07 | Native UI | IMPLEMENTED: preview layout and DPI checks; prior hosted UIA evidence; actual client waived. |
+| CS-07 | Native UI | FIXED/RETEST PENDING: explicit native control print handlers and pixel regression after failed Server 2022 capture. Client acceptance waived. |
 | CS-08 | Installer/autostart | IMPLEMENTED: installer smoke and settings fixture; real sign-in/UAC waived. |
 | CS-09 | Compatibility boundaries | DECISION: x64 Windows 10/11 target; ARM64 emulation unqualified; x86 unsupported. |
 | CS-10 | Comparative resource benchmarks | PARTIAL: prior hosted idle observations and nominal model cadence; real active comparison waived. |
@@ -38,3 +38,9 @@ See [client acceptance](windows-client-acceptance.md). Raw client evidence
 must stay private. No paid services, driver installation or elevation changes.
 
 Implementation status is not a test result. Current CI must be checked against the exact branch revision before marking any new implementation verified.
+
+## CI checkpoint: b0648c1
+
+- [Linux run 51472611274](https://github.com/zerohertzmorii/clean-scroll/actions/runs/51472611274): 60/60 model tests and 200 nominal cadence scenarios completed.
+- [Windows run 51472610951](https://github.com/zerohertzmorii/clean-scroll/actions/runs/51472610951): Server 2025 candidate passed; Server 2022 passed 93 ordinary and 4 isolated Rust tests, then failed required reopened-window capture. Downloaded artifact 17722226977 confirms native/UIA values 137/237 and settings persistence passed; rejected captures had uniform controls 102 and 106. This is a rendering failure in the capture path, not evidence that the actual physical display was blank. Rejected images are not treated as passing evidence.
+- Correction: render handle-only WM_PRINTCLIENT requests directly through the existing control paint routines, preserve pointer-message guards, add native pixel verification, and try the documented default PrintWindow mode if full-content rendering fails. Same acceptance criteria for both modes. Current revision needs CI.

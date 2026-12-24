@@ -231,6 +231,10 @@ function Invoke-Capture([object]$Context, [bool]$Required) {
     Write-NewJson (Join-Path $outputRoot ($label + '-supervisor.json')) $record
     if ($Required -and $record.status -ne 'passed') {
         # Keep collecting the independent UIA evidence; final status still fails.
+        foreach ($log in @($record.stdout,$record.stderr)) {
+            $logPath=Join-Path $outputRoot $log
+            if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 16 | Write-Host }
+        }
         $failures.Add("Required capture failed: $label; $($record.error)")
     }
 }
