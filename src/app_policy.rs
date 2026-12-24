@@ -120,8 +120,12 @@ pub(crate) fn options(context:Context, global:Options)->Option<Options> {
     let ids=recipients(context)?;
     let state=STATE.try_lock().ok()?;
     let mut rules=[Rule::Global;4];
-    for (index,pid) in ids.into_iter().enumerate() {
-        if pid!=0 { rules[index]=state.entries.iter().find(|entry|entry.pid==pid)?.rule; }
+    let mut count=0;
+    for pid in ids {
+        if pid!=0 {
+            rules[count]=state.entries.iter().find(|entry|entry.pid==pid)?.rule;
+            count+=1;
+        }
     }
-    app_rules::resolve(rules,global)
+    app_rules::resolve(rules[..count].iter().copied(),global)
 }

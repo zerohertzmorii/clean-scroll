@@ -60,21 +60,19 @@ impl Rules {
     }
 }
 
-// Multiple candidate recipients can disagree. Exclusion or conflicting
-// numeric overrides always wins over guessing a destination.
+// Require agreement among all non-null candidate recipients.
 pub(crate) fn resolve(rules: impl IntoIterator<Item=Rule>, global: Options) -> Option<Options> {
-    let mut custom = None;
+    let mut selected = None;
     for rule in rules {
-        match rule {
-            Rule::Global => {}
+        let effective = match rule {
+            Rule::Global => global,
             Rule::Exclude => return None,
-            Rule::Custom(options) => {
-                if custom.is_some_and(|previous| previous != options) { return None; }
-                custom = Some(options);
-            }
-        }
+            Rule::Custom(options) => options,
+        };
+        if selected.is_some_and(|previous| previous != effective) { return None; }
+        selected=Some(effective);
     }
-    Some(custom.unwrap_or(global))
+    Some(selected.unwrap_or(global))
 }
 
 #[cfg(test)]
@@ -101,7 +99,9 @@ mod tests {
         let a=Options{speed:125,smoothing:180};
         let b=Options{speed:150,smoothing:160};
         assert_eq!(resolve([Rule::Global],g),Some(g));
-        assert_eq!(resolve([Rule::Global,Rule::Custom(a),Rule::Custom(a)],g),Some(a));
+        assert_eq!(resolve([Rule::Custom(a),Rule::Custom(a)],g),Some(a));
+        assert_eq!(resolve([Rule::Global,Rule::Custom(a)],g),None);
+        assert_eq!(resolve([Rule::Global,Rule::Custom(g)],g),Some(g));
         assert_eq!(resolve([Rule::Custom(a),Rule::Exclude],g),None);
         assert_eq!(resolve([Rule::Custom(a),Rule::Custom(b)],g),None);
     }
