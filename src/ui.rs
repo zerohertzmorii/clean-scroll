@@ -12,8 +12,9 @@ use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Accessibility::{HIGHCONTRASTW, HCF_HIGHCONTRASTON};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus, IsWindowEnabled};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::Win32::UI::Shell::{SetWindowSubclass, RemoveWindowSubclass, DefSubclassProc};
 
 pub const UI_COMMAND: u32 = WM_APP + 2;
 pub const UI_REFRESH: u32 = WM_APP + 3;
@@ -165,6 +166,10 @@ unsafe fn create_control(hwnd:HWND,view:&View,id:u32,a:Area)->bool{
         WS_CHILD|WS_VISIBLE|style|(if is_label{0}else{WS_TABSTOP}),r.left,r.top,r.right-r.left,r.bottom-r.top,
         hwnd,id as usize as _,GetModuleHandleW(null()),null());
     if control.is_null(){return false;}
+    // WM_PRINTCLIENT is a handle-only drawing request. Render these custom
+    // controls directly, without depending on pointer-bearing cross-thread
+    // WM_DRAWITEM / WM_NOTIFY messages from a PrintWindow request.
+    if !is_label && SetWindowSubclass(control,Some(print_control),id as usize,0)==0{return false;}
     // Explicit order instead of relying on the insertion behavior of CreateWindowExW.
     if SetWindowPos(control,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)==0{return false;}
     if is_label{SendMessageW(control,WM_SETFONT,view.fonts().strong as usize,1);}
@@ -327,8 +332,8 @@ unsafe fn paint(hwnd:HWND,v:&View){
     }
     EndPaint(hwnd,&ps);
 }
-unsafe fn draw_slider(draw:&NMCUSTOMDRAW,v:&View){
-    let h=draw.hdc;let control=draw.hdr.hwndFrom;let p=v.palette.get();let d=v.dpi.get();
+unsafe fn draw_slider_to(h:HDC,control:HWND,v:&View){
+    let p=v.palette.get();let d=v.dpi.get();
     let mut bounds=RECT::default();GetClientRect(control,&mut bounds);fill(h,bounds,p.bg);
     // Match native thumb/channel geometry; don't invent a separate hit target.
     let mut channel=RECT::default();let mut thumb=RECT::default();
@@ -343,10 +348,9 @@ unsafe fn draw_slider(draw:&NMCUSTOMDRAW,v:&View){
     circle(h,RECT{left:x-rad,top:y-rad,right:x+rad+1,bottom:y+rad+1},p.text,p.accent);
     if GetFocus()==control{let mut r=bounds;InflateRect(&mut r,-1,-1);DrawFocusRect(h,&r);}
 }
-unsafe fn draw_button(item:&DRAWITEMSTRUCT,v:&View){
-    let h=item.hDC;let p=v.palette.get();let d=v.dpi.get();let f=v.fonts();
-    let r=item.rcItem;let id=item.CtlID;
-    let disabled=item.itemState&ODS_DISABLED!=0;let pressed=item.itemState&ODS_SELECTED!=0;
+unsafe fn draw_button_to(h:HDC,r:RECT,id:u32,state:u32,v:&View){
+    let p=v.palette.get();let d=v.dpi.get();let f=v.fonts();
+    let disabled=state&ODS_DISABLED!=0;let pressed=state&ODS_SELECTED!=0;
     let selected=match id{PROFILE_CLASSIC=>!v.fluid.get(),PROFILE_FLUID=>v.fluid.get(),_=>false};
     fill(h,r,if id==TOGGLE{p.surface}else{p.bg});
     if matches!(id,FINE|AUTOSTART){
@@ -382,9 +386,46 @@ unsafe fn draw_button(item:&DRAWITEMSTRUCT,v:&View){
         let mut inner=r;InflateRect(&mut inner,-px(5,d),0);
         label(h,inner,s,f.strong,fg,DT_CENTER);
     }
-    if item.itemState&ODS_FOCUS!=0{
+    if state&ODS_FOCUS!=0{
         let mut focus=r;InflateRect(&mut focus,-px(3,d).max(1),-px(3,d).max(1));DrawFocusRect(h,&focus);
     }
+}
+// The standard controls have no non-client decoration. Handle explicit
+// printing with the existing painting functions and leave all other native
+// messages, including accessibility, keyboard and mouse handling, untouched.
+unsafe extern "system" fn print_control(control:HWND,msg:u32,wp:WPARAM,lp:LPARAM,id:usize,_data:usize)->LRESULT{
+    if msg==WM_NCDESTROY{
+        RemoveWindowSubclass(control,Some(print_control),id);
+        return DefSubclassProc(control,msg,wp,lp);
+    }
+    if msg==WM_PRINT || msg==WM_PRINTCLIENT{
+        if msg==WM_PRINT && lp&PRF_CLIENT as isize==0{return DefSubclassProc(control,msg,wp,lp);}
+        if lp&PRF_CHECKVISIBLE as isize!=0 && IsWindowVisible(control)==0{return 0;}
+        let owner=GetParent(control);
+        if GetDlgItem(owner,id as i32)==control{
+            if let Some(v)=view_for(owner){
+                let h=wp as HDC;
+                // SaveDC also rejects invalid DC handles. Never dereference
+                // message-supplied pointers or change the caller's DC state.
+                let saved=SaveDC(h);
+                if saved==0{return 0;}
+                if matches!(id as u32,SLIDER_SPEED|SLIDER_SMOOTH){
+                    draw_slider_to(h,control,&v);
+                }else if matches!(id as u32,TOGGLE|FINE|AUTOSTART|PROFILE_CLASSIC|PROFILE_FLUID|QUIT){
+                    let mut r=RECT::default();
+                    GetClientRect(control,&mut r);
+                    let mut state=0;
+                    if IsWindowEnabled(control)==0{state|=ODS_DISABLED;}
+                    if GetFocus()==control{state|=ODS_FOCUS;}
+                    if SendMessageW(control,BM_GETSTATE,0,0)&BST_PUSHED as isize!=0{state|=ODS_SELECTED;}
+                    draw_button_to(h,r,id as u32,state,&v);
+                }
+                RestoreDC(h,saved);
+                return 0;
+            }
+        }
+    }
+    DefSubclassProc(control,msg,wp,lp)
 }
 unsafe fn invalidate(hwnd:HWND,v:&View,a:Area){InvalidateRect(hwnd,&a.rect(v.dpi.get()),0);}
 unsafe fn refresh_frame(hwnd:HWND,v:&View){
@@ -416,6 +457,14 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
             for (id,a) in LAYOUT{if !create_control(hwnd,v,id,a){return -1;}}return 0;
         }
         WM_PAINT=>{if let Some(v)=view.as_ref(){paint(hwnd,v);return 0;}}
+        WM_PRINTCLIENT=>{
+            if let Some(v)=view.as_ref(){
+                let h=wp as HDC;
+                let saved=SaveDC(h);
+                if saved!=0{scene(hwnd,h,v);RestoreDC(h,saved);}
+            }
+            return 0;
+        }
         WM_ERASEBKGND=>return 1,
         WM_CTLCOLORSTATIC if lp!=0=>{
             if let Some(v)=view.as_ref(){
@@ -431,7 +480,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
             if let Some(v)=view.as_ref(){
                 let item=&*(lp as *const DRAWITEMSTRUCT);
                 if LAYOUT.iter().any(|(id,_)|*id==item.CtlID)&&item.hwndItem==GetDlgItem(hwnd,item.CtlID as i32){
-                    draw_button(item,v);return 1;
+                    draw_button_to(item.hDC,item.rcItem,item.CtlID,item.itemState,v);return 1;
                 }
             }
         }
@@ -439,7 +488,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
             let header=&*(lp as *const NMHDR);let id=header.idFrom as u32;
             if header.code==(-12i32 as u32)&&matches!(id,SLIDER_SPEED|SLIDER_SMOOTH)&&header.hwndFrom==GetDlgItem(hwnd,id as i32){
                 if let Some(v)=view.as_ref(){let draw=&*(lp as *const NMCUSTOMDRAW);
-                    if draw.dwDrawStage==1{draw_slider(draw,v);return 4;}
+                    if draw.dwDrawStage==1{draw_slider_to(draw.hdc,header.hwndFrom,v);return 4;}
                 }
             }
         }
@@ -663,6 +712,30 @@ mod tests{
             assert_eq!(GetUpdateRect(w,null_mut(),0),0);
             for (id,_) in LAYOUT{
                 assert_eq!(GetUpdateRect(GetDlgItem(w,id as i32),null_mut(),0),0,"unpainted control {id}");
+            }
+            // Exercise the new print path on the actual native controls
+            // with a private memory DC. It must paint non-uniform content
+            // without relying on pointer-bearing owner-draw notifications.
+            for id in [TOGGLE,FINE,AUTOSTART,PROFILE_CLASSIC,PROFILE_FLUID,QUIT,SLIDER_SPEED,SLIDER_SMOOTH]{
+                let c=GetDlgItem(w,id as i32);
+                let mut rect=RECT::default();assert_ne!(GetClientRect(c,&mut rect),0);
+                let screen=GetDC(c);assert!(!screen.is_null());
+                let mem=CreateCompatibleDC(screen);assert!(!mem.is_null());
+                let bitmap=CreateCompatibleBitmap(screen,rect.right,rect.bottom);assert!(!bitmap.is_null());
+                let old=SelectObject(mem,bitmap as _);
+                fill(mem,rect,rgb(219,17,212));
+                SendMessageW(c,WM_PRINTCLIENT,mem as usize,PRF_CLIENT as isize);
+                let first=GetPixel(mem,1,1);
+                assert_ne!(first,0xffffffff);
+                assert_ne!(first,rgb(219,17,212),"unpainted {id}");
+                let mut varied=false;
+                'pixels: for y in 2..rect.bottom-2{
+                    for x in 2..rect.right-2{
+                        if GetPixel(mem,x,y)!=first{varied=true;break 'pixels;}
+                    }
+                }
+                SelectObject(mem,old);DeleteObject(bitmap as _);DeleteDC(mem);ReleaseDC(c,screen);
+                assert!(varied,"uniform print output {id}");
             }
             drop(v);
             assert_ne!(DestroyWindow(w),0);
