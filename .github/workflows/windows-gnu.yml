@@ -65,6 +65,23 @@ jobs:
           node scripts/generate-icons.mjs --check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Lint and record locked dependencies
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $toolchain = '1.100.0-x86_64-pc-windows-gnu'
+          rustup component add clippy rustfmt --toolchain $toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force validation-artifacts | Out-Null
+          cargo +$toolchain clippy --locked --target x86_64-pc-windows-gnu --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +$toolchain tree --locked --target x86_64-pc-windows-gnu | Tee-Object validation-artifacts/dependency-tree.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +$toolchain fmt --all -- --check *> validation-artifacts/rustfmt-report.txt
+          if ($LASTEXITCODE -ne 0) { Write-Warning 'Formatting debt: advisory report saved.' }
+
       - name: Compile foreground wheel receiver
         if: matrix.revision == 'candidate'
         shell: powershell
@@ -86,6 +103,30 @@ jobs:
           $size = (Get-Item $exe).Length
           $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash
           "Release executable: bytes=$size SHA256=$hash"
+
+      - name: Record clean-build reproducibility
+        if: matrix.revision == 'candidate'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repeat = Join-Path $env:RUNNER_TEMP 'clean-scroll-rebuild'
+          cargo +1.100.0-x86_64-pc-windows-gnu build --locked --release --target x86_64-pc-windows-gnu --target-dir $repeat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $original = 'target/x86_64-pc-windows-gnu/release/clean-scroll.exe'
+          $rebuilt = Join-Path $repeat 'x86_64-pc-windows-gnu/release/clean-scroll.exe'
+          $a = (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
+          $b = (Get-FileHash -LiteralPath $rebuilt -Algorithm SHA256).Hash
+          [ordered]@{
+            commit = $env:GITHUB_SHA; image = $env:ImageVersion
+            rust = '1.100.0-x86_64-pc-windows-gnu'
+            gcc = @(gcc --version); windres = @(& $env:WINDRES --version)
+            lock_sha256 = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash
+            original_sha256 = $a; clean_rebuild_sha256 = $b
+            identical = ($a -ceq $b)
+            scope = 'same runner, different clean target directory'
+          } | ConvertTo-Json -Depth 4 | Set-Content validation-artifacts/reproducibility.json -Encoding utf8
+          Get-Content validation-artifacts/reproducibility.json
+          if ($a -cne $b) { Write-Warning 'Clean rebuild differs.' }
 
       - name: Compile candidate installer
         if: matrix.revision == 'candidate'
