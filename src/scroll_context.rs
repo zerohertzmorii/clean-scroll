@@ -135,11 +135,14 @@ impl ContextQueue {
     }
 
     pub(crate) fn diagnostics(&self) -> String {
-        match self.pending.try_lock() {
-            Ok(pending)=>format!("Signed distance (1/100 wheel unit; V/H):\n{}\nOverload rejections: {}",
-                pending.budget.diagnostics(),self.overloads.load(Ordering::Relaxed)),
-            Err(_)=>"Queue snapshot busy or unavailable. Retry diagnostics.".to_owned(),
-        }
+        let snapshot=match self.pending.try_lock() {
+            Ok(pending)=>pending.budget.snapshot(),
+            Err(_)=>return "Queue snapshot busy or unavailable. Retry diagnostics.".to_owned(),
+        };
+        let lines=snapshot.into_iter().map(|(name,d)|format!("{name}: V={} H={}",d.v,d.h))
+            .collect::<Vec<_>>().join("\n");
+        format!("Signed distance (1/100 wheel unit; V/H):\n{lines}\nOverload rejections: {}",
+            self.overloads.load(Ordering::Relaxed))
     }
 
     pub(crate) fn settle_frame(&self, s: Settlement) -> bool {
@@ -272,6 +275,7 @@ mod tests {
         let q=ContextQueue::new();
         q.reset();
         let mut scratch=Vec::with_capacity(MAX_EVENTS);
+        let capacities=(scratch.capacity(),q.pending.lock().unwrap().events.capacity());
         for i in 0..4096 {
             let id=i%13+1;
             assert!(q.offer(Some(context(id)),Some((false,120))));
@@ -287,7 +291,8 @@ mod tests {
             assert!(q.settle_frame(settlement));
             if i%4==3 {assert!(q.settle_frame(Settlement{cancelled:batch.scaled,..Settlement::default()}));}
             assert!(q.pending.lock().unwrap().budget.balanced());
-            assert!(scratch.capacity()>=MAX_EVENTS && scratch.capacity()<=MAX_EVENTS*2);
+            let pending_capacity=q.pending.lock().unwrap().events.capacity();
+            assert!((scratch.capacity(),pending_capacity)==capacities || (pending_capacity,scratch.capacity())==capacities);
         }
         q.stopped(false);
         assert!(q.pending.lock().unwrap().budget.balanced());

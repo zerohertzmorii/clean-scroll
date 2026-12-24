@@ -135,11 +135,10 @@ impl Budget {
         self.worker_abs = Distance::ZERO;
     }
 
-    pub(crate) fn diagnostics(&self) -> String {
-        let line=|name:&str,d:Distance|format!("{name}: V={} H={}",d.v,d.h);
-        [line("Accepted",self.accepted),line("Inserted",self.inserted),
-         line("Cancelled",self.cancelled),line("Uncertain",self.uncertain),
-         line("Fault",self.fault),line("Queued",self.queued),line("Worker residual",self.worker)].join("\n")
+    pub(crate) fn snapshot(&self) -> [(&'static str,Distance);7] {
+        [("Accepted",self.accepted),("Inserted",self.inserted),
+         ("Cancelled",self.cancelled),("Uncertain",self.uncertain),
+         ("Fault",self.fault),("Queued",self.queued),("Worker residual",self.worker)]
     }
 
     #[cfg(test)]
