@@ -60,6 +60,7 @@ pub struct WheelHook {
     animation_thread: Option<JoinHandle<()>>,
     wake_event: Arc<WakeEvent>,
     hook_stop: Arc<AtomicBool>,
+    _policy: crate::app_policy::PolicyGuard,
 }
 
 // This is local process health, not proof that Windows still has the hook
@@ -115,6 +116,8 @@ impl WheelHook {
         let reservation = HookThreadReservation::acquire(&HOOK_THREAD_IN_FLIGHT)
             .ok_or_else(|| "A previous hook thread is still stopping.".to_owned())?;
 
+        let policy = crate::app_policy::PolicyGuard::new()?;
+        Self::refresh_app_policy();
         Self::set_options(speed_percent, smoothing_ms);
         SEND_FAILED.store(false, Ordering::Release);
         WAKE_FAILED.store(false, Ordering::Release);
@@ -234,6 +237,7 @@ impl WheelHook {
             animation_thread: Some(animation_thread),
             wake_event,
             hook_stop,
+            _policy: policy,
         })
     }
 
@@ -241,6 +245,10 @@ impl WheelHook {
     // Invalidate queued and in-flight epochs without waiting for either worker.
     pub(crate) fn lifecycle_transition(reason: u32, pause: bool) {
         LIFECYCLE.transition(reason, pause, || PENDING.invalidate());
+    }
+
+    pub(crate) fn refresh_app_policy() {
+        if crate::app_policy::enabled() { crate::app_policy::refresh(current_context()); }
     }
 
     pub fn set_options(speed_percent: u32, smoothing_ms: u32) {
@@ -469,10 +477,14 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             if let Some(horizontal) = horizontal {
                 let delta = (event.mouseData >> 16) as u16 as i16 as i32;
                 if delta != 0 {
+                    let generation = PENDING.generation();
                     let fine = pass_through_delta(delta, PASS_SMALL_DELTAS.load(Ordering::Acquire));
-                    let context = context_at(event.pt);
-                    let options = Options::unpack(OPTIONS.load(Ordering::Acquire));
-                    let accepted = PENDING.offer_timed(context, (!fine).then_some((horizontal, delta)), options);
+                    let global = Options::unpack(OPTIONS.load(Ordering::Acquire));
+                    let selected = context_at(event.pt).and_then(|context|
+                        crate::app_policy::options(context,global).map(|options|(context,options)));
+                    let (context,options)=selected.map_or((None,global),|(c,o)|(Some(c),o));
+                    let accepted = !LIFECYCLE.paused() &&
+                        PENDING.offer_for_generation(generation,context,(!fine).then_some((horizontal,delta)),options);
                     if signal_accepted(accepted, &ACTIVE, &WAKE_FAILED, || {
                         if !PENDING.take_idle_wake() { return true; }
                         let handle = WAKE_HANDLE.load(Ordering::Acquire);
@@ -529,13 +541,15 @@ fn cancel_motion(motion: &mut Timeline, fluid: bool) -> Distance {
     remaining
 }
 
-fn valid_context(token: Token) -> bool {
-    !LIFECYCLE.paused()
-        && PENDING.is_current(token)
-        && current_context() == Some(token.context)
-        && PENDING.is_current(token)
-        && !LIFECYCLE.paused()
+fn validated_options(token: Token) -> Option<Options> {
+    if LIFECYCLE.paused() || !PENDING.is_current(token)
+        || current_context() != Some(token.context) { return None; }
+    let global=Options::unpack(OPTIONS.load(Ordering::Acquire));
+    let selected=crate::app_policy::options(token.context,global)?;
+    (PENDING.is_current(token) && !LIFECYCLE.paused()).then_some(selected)
 }
+
+fn valid_context(token: Token) -> bool { validated_options(token).is_some() }
 
 fn wait_until(wake: &WakeEvent, timer: Option<&HighResTimer>, deadline: Instant) -> WakeResult {
     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -614,15 +628,15 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
             || impulses.first().is_some_and(|event| cutoff.saturating_duration_since(event.at) > MAX_LATENESS);
         if let Some(current) = token {
             if batch.has_delta() || motion.has_work() {
-                if stale || !valid_context(current) || !ACTIVE.load(Ordering::Acquire) {
+                let live=if stale {None} else {validated_options(current)};
+                if live.is_none() || !ACTIVE.load(Ordering::Acquire) {
                     PENDING.invalidate_token(current);
                     PENDING.cancel_raw(batch);
                     settlement.cancelled = settlement.cancelled + batch.scaled
                         + cancel_motion(&mut motion, fluid);
                     token = None;
                 } else {
-                    let live = Options::unpack(OPTIONS.load(Ordering::Acquire));
-                    let (v, h) = motion.frame(&impulses, cutoff, live);
+                    let (v, h) = motion.frame(&impulses, cutoff, live.expect("validated options"));
                     let output = Distance::output(v, h);
                     if !ACTIVE.load(Ordering::Acquire)
                         || LIFECYCLE.paused()

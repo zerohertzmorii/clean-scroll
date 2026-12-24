@@ -118,3 +118,16 @@ the [earlier validation notes](https://github.com/zerohertzmorii/clean-scroll/bl
 ## Hardware-independent model checks
 
 `rustc --edition=2021 --test scripts/model-tests.rs -o model-tests` compiles the actual pure production modules without Win32 or Cargo dependencies. `scripts/model-cadence.rs` compares 200 fixed-interval, single-notch scenarios, with model receipt timing only. No synthetic hook events, physical hardware, OS wakeups or display-latency claim. The settings preview uses the same interpolation; drawing occurs only during paint, with no additional recurring timer. Default cadence stays at 12 ms pending actual scheduler evidence. The read-only GitHub Actions model workflow also runs on pull requests.
+
+## Optional app policy
+
+Rules are parsed only when enabling, with a 16 KiB / 64-rule bound.
+The existing UI monitor resolves at most four candidate recipient processes
+(foreground, hover, focus, capture) using limited query handles. The bounded
+cache retains process handles while cached, not image paths; the hook never
+opens processes or reads files. No rules means no extra process lookups or
+timer. Unknown recipients, a busy cache, conflicting custom options or any
+exclusion fail open and invalidate pending motion. Numeric overrides are
+sampled at admission and checked at frames. Window and OS insertion remain
+best effort, not an atomic target guarantee. Generation CAS rejects events
+sampled before an invalidation, including pause/resume boundaries.

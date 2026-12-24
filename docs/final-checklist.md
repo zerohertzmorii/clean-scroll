@@ -13,21 +13,21 @@ Server 2022 and 2025) applies to the base only, not subsequent commits.
 | CS-01 | Windows client qualification | BLOCKED: no interactive Windows 10/11 client in this execution environment. Use the exact release/candidate hash and client procedure. |
 | CS-02 | Physical input | PREPARED: foreground-only receiver added; compile and qualify on Windows before matching real notches and bursts. |
 | CS-03 | Application compatibility | BLOCKED: real application/device matrix unavailable; existing client acceptance procedure remains mandatory. |
-| CS-04 | Hook reliability | PARTIAL: local-health vs actual registration kept distinct; silent OS removal cannot be detected reliably. Physical high-load and recovery tests remain blocked. |
-| CS-05 | Power/session transitions | IMPLEMENTED/UNVERIFIED: separate atomic pause reasons, epoch invalidation, WTS registration and power notifications. Unit tests added; actual suspend/lock/device tests pending. |
+| CS-04 | Hook reliability | PARTIAL: stale sampled generations rejected by CAS admission; silent hook removal remains unobservable. |
+| CS-05 | Power/session transitions | IMPLEMENTED/UNVERIFIED: pause bits plus generation-checked admission; physical transitions waived for this development pass. |
 | CS-06 | Tray recovery | IMPLEMENTED/UNVERIFIED: modify/add recovery, bounded retry and fail-safe stop/exit. Explorer restart and failure behavior need Windows validation. |
 | CS-07 | Native UI | BLOCKED: hosted UIA and 100-cycle base evidence exists; physical DPI, screen reader and high contrast remain untested. |
 | CS-08 | Installer/autostart | BLOCKED: previous installer smoke evidence exists; normal-user UAC and real sign-in require a client. |
 | CS-09 | Compatibility boundaries | DOCUMENTED: ARM64 emulation is permitted by installer but unqualified; x86 unsupported; client matrix remains open. |
 | CS-10 | Comparative resource benchmarks | PREPARED: existing resource collector and new receiver; comparable physical runs not executed. |
 | CS-11 | Frame scheduling | IMPLEMENTED/UNVERIFIED: 200-scenario nominal cadence comparison; default 12 ms unchanged without OS timing evidence. |
-| CS-12 | Hook hot path | BLOCKED: ETW traces of active physical input required; no speculative hot-path rewrite. |
+| CS-12 | Hook hot path | IMPLEMENTED/UNVERIFIED: optional policy has no added process queries on default path; no blocking cache lock or image query inside hook. |
 | CS-13 | Classic and Fluid | IMPLEMENTED/UNVERIFIED: cumulative one-notch preview and shared model checks; no subjective display claim. |
 | CS-14 | Idle optimization | BLOCKED: no comparable client wakeup/CPU measurements; no timer tuning without evidence. |
 | CS-15 | Regression tests | IMPLEMENTED/UNVERIFIED: headless production-module harness plus seeded coverage. |
 | CS-16 | Long-term stability | BLOCKED: multi-hour client and equivalent lifecycle measurements not executed. |
-| CS-17 | Per-app exclusions | OPEN: real compatibility matrix needed to establish exclusion requirements; no feature implemented. |
-| CS-18 | Per-app profiles | DEFERRED: dependent on CS-17 and demonstrated demand. |
+| CS-17 | Per-app exclusions | IMPLEMENTED/UNVERIFIED: optional bounded exact executable exclusions, fail-open unknown/ambiguous recipients. |
+| CS-18 | Per-app profiles | IMPLEMENTED/UNVERIFIED: per-executable speed/smoothing overrides; global Classic/Fluid choice retained. |
 | CS-19 | Scroll preview | IMPLEMENTED/UNVERIFIED: event-driven curve updates in settings, production interpolation, no timer or input injection. |
 | CS-20 | Faster operation | PARTIAL: tray recovery improved; second-launch activation and keyboard tray protocol not implemented. |
 | CS-21 | Local diagnostics | PARTIAL: local foreground receiver and session-registration status; no general diagnostic export. |

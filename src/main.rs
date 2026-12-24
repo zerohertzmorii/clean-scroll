@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_events;
+mod app_rules;
+mod app_policy;
 mod autostart;
 mod preferences;
 mod smoothing;
@@ -379,6 +381,7 @@ unsafe fn process_event(hwnd: HWND, app: &mut App, event: Event) -> bool {
             if app.settings_dirty { save_settings(hwnd, app); }
         }
         Event::Monitor => {
+            WheelHook::refresh_app_policy();
             // The local worker state can reveal failures. It cannot prove
             // that Windows has not silently removed a timed-out hook.
             if let Some(message) = app.hook.as_ref().and_then(WheelHook::failure_message) {

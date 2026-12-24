@@ -15,3 +15,6 @@ mod scroll_context;
 mod session_gate;
 #[path = "../src/curve_preview.rs"]
 mod curve_preview;
+
+#[path = "../src/app_rules.rs"]
+mod app_rules;

@@ -97,6 +97,8 @@ impl ContextQueue {
         self.overloads.store(0, Ordering::Relaxed);
     }
 
+    pub(crate) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
+
     pub(crate) fn invalidate(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -149,7 +151,12 @@ impl ContextQueue {
         self.offer_timed(context, delta, Options::default())
     }
 
+    #[cfg(test)]
     pub(crate) fn offer_timed(&self, context: Option<Context>, delta: Option<(bool, i32)>, options: Options) -> bool {
+        self.offer_for_generation(self.generation(),context,delta,options)
+    }
+
+    pub(crate) fn offer_for_generation(&self, expected:u64, context: Option<Context>, delta: Option<(bool, i32)>, options: Options) -> bool {
         let Some(context) = context else {
             self.invalidate();
             return false;
@@ -158,10 +165,15 @@ impl ContextQueue {
             self.invalidate();
             return false;
         };
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.generation();
+        // An event sampled before a lifecycle/context invalidation must
+        // never be re-tagged as a new gesture after that barrier.
+        if generation!=expected {return false;}
         if !pending.batch.token.is_some_and(|t| t.generation == generation && t.context == context) {
             let generation = if pending.batch.token.is_some_and(|t| t.generation == generation) {
-                self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+                let next=generation.wrapping_add(1);
+                if self.generation.compare_exchange(generation,next,Ordering::AcqRel,Ordering::Acquire).is_err(){return false;}
+                next
             } else {
                 generation
             };
@@ -245,6 +257,18 @@ mod tests {
     use super::*;
     fn context(id: usize) -> Context {
         Context { foreground: id, hovered: id + 1, focus: id + 2, capture: 0 }
+    }
+
+    #[test]
+    fn stale_sample_cannot_resurrect_a_motion_epoch() {
+        let q=ContextQueue::new();
+        assert!(q.offer(Some(context(1)),Some((false,120))));
+        let old=q.generation();
+        q.invalidate();
+        assert!(!q.offer_for_generation(old,Some(context(2)),Some((false,120)),Options::default()));
+        assert!(!q.drain().has_delta());
+        assert!(q.offer(Some(context(2)),Some((false,120))));
+        assert_eq!(q.drain().vertical,120);
     }
 
     #[test]

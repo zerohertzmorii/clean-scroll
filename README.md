@@ -75,3 +75,25 @@ Clean Scroll processes wheel input locally. It has no network client or
 telemetry.
 
 [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+
+## Optional application rules (development branch)
+
+The optional UTF-8 file `%LOCALAPPDATA%\CleanScroll\applications.txt` can
+contain up to 64 exact executable-name rules (ASCII, case-insensitive):
+
+```text
+# leave this program's wheel input unchanged
+game.exe = off
+# speed percent, smoothing milliseconds
+editor.exe = 125, 180
+```
+
+These example executable names are placeholders. Create the directory/file
+yourself if needed, then turn smoothing off and on to reload. A missing or
+empty file preserves the original behavior. A malformed file prevents
+enabling until corrected. Per-app settings override only numeric speed and
+smoothing; the chosen Classic/Fluid algorithm is global. All potential
+recipient processes must be identified, and exclusions/conflicting rules
+pass through. Newly encountered processes may pass through until the
+existing one-second monitor resolves them. No process names, paths or wheel
+events are recorded or transmitted. The preview represents global settings.
