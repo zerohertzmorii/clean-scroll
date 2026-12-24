@@ -23,3 +23,28 @@ Keep raw client logs, registry exports, screenshots, device IDs and unrelated
 window titles outside the repository. Hosted CI may save its own test
 diagnostics; these are not part of the release payload. Never put personal
 access tokens or local test archives in source control or release assets.
+
+## Development candidate verification and migration
+
+For development, physical Windows client tests are waived, not recorded as
+passed. The Linux model harness and isolated Windows CI verify the available
+scope. Main, stable releases and existing preview tags remain unchanged.
+
+The candidate workflow records locked dependencies, runs Clippy, saves an
+advisory formatting report and compares separate clean executable builds on
+the same runner. Matching hashes establish only that limited reproducibility
+scope; cross-image and installer reproducibility are not implied.
+
+For 0.26 to 0.27, exit the running instance, disable autostart in its owning
+version, and install to a separate empty directory. To replace 0.27, uninstall
+the previous 0.27 first; shared SettingsV1 and optional app rules remain.
+Reinstall, verify preferences and explicitly enable autostart if desired.
+Rollback uses the old installer after disabling the current owner's autostart
+and exiting. Do not overwrite files or automatically transfer ownership.
+The disposable hosted installer smoke test now checks the exact SettingsV1
+fixture through installation, refusals and uninstallation.
+
+Distribution remains unsigned. Verify release checksums against the exact
+published artifacts. GitHub artifact attestations can supplement provenance
+for public repositories, but are not Authenticode or a SmartScreen guarantee.
+No signing purchase or stable publication is part of development verification.
