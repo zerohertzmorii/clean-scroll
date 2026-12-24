@@ -1,0 +1,45 @@
+name: Hardware-independent model checks
+
+on:
+  push:
+    branches: [main, v0.27-windows]
+  pull_request:
+    branches: [main, v0.27-windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: headless-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install pinned compiler
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustc +1.100.0 --version --verbose
+      - name: Execute production-model tests
+        run: |
+          rustc +1.100.0 --edition=2021 --test scripts/model-tests.rs -o "$RUNNER_TEMP/model-tests"
+          "$RUNNER_TEMP/model-tests"
+      - name: Compare nominal frame intervals
+        run: |
+          mkdir -p validation-artifacts
+          rustc +1.100.0 --edition=2021 -O scripts/model-cadence.rs -o "$RUNNER_TEMP/model-cadence"
+          "$RUNNER_TEMP/model-cadence" > validation-artifacts/model-cadence.csv
+          test "$(wc -l < validation-artifacts/model-cadence.csv)" -eq 201
+          git rev-parse HEAD > validation-artifacts/revision.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: model-cadence-${{ github.sha }}
+          path: validation-artifacts/
+          if-no-files-found: error
+          retention-days: 30

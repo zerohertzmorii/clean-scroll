@@ -24,7 +24,7 @@ checksums in the release.
 
 Left-click the tray icon to open settings, or right-click for the menu.
 
-- Enable smoothing and adjust speed and smoothing time to taste.
+- Enable smoothing and adjust speed and smoothing time to taste. The development settings window includes a live one-notch model curve (not measured screen displacement).
 - **Classic** has a longer tail (up to three times the smoothing setting).
   **Fluid** is experimental and uses a shorter tail.
 - Fine wheel steps can pass through unchanged. Ctrl, Shift and Alt wheel

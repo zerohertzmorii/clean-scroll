@@ -23,7 +23,7 @@ pub const SLIDER_SMOOTH: u32 = 211;
 const CLASS_NAME: &str = "CleanScrollSettings01";
 const TBM_GETPOS: u32 = WM_USER;
 const WIDTH: i32 = 432;
-const HEIGHT: i32 = 486;
+const HEIGHT: i32 = 560;
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const EX_STYLE: u32 = WS_EX_CONTROLPARENT;
 
@@ -45,13 +45,14 @@ const LAYOUT: [(u32,Area);10] = [
     (SLIDER_SPEED,Area(24,232,384,30)),
     (LABEL_SMOOTH,Area(24,269,220,22)),
     (SLIDER_SMOOTH,Area(24,292,384,30)),
-    (FINE,Area(24,354,384,39)),
-    (AUTOSTART,Area(24,398,384,39)),
-    (QUIT,Area(334,448,74,30)),
+    (FINE,Area(24,428,384,39)),
+    (AUTOSTART,Area(24,472,384,39)),
+    (QUIT,Area(334,522,74,30)),
 ];
 const SPEED_VALUE:Area=Area(294,209,114,22);
 const SMOOTH_VALUE:Area=Area(294,269,114,22);
 const TAIL:Area=Area(24,323,384,22);
+const PREVIEW:Area=Area(24,349,384,65);
 fn px(v:i32,d:u32)->i32 { ((i64::from(v)*i64::from(d)+48)/96) as i32 }
 fn fitted_dpi(dpi:u32,w:i32,h:i32)->u32 {
     let fit=(i64::from(w.max(0))*96/i64::from(WIDTH)).min(i64::from(h.max(0))*96/i64::from(HEIGHT));
@@ -257,6 +258,35 @@ unsafe fn label(h:HDC,mut r:RECT,s:&str,f:HFONT,c:u32,align:u32){
 }
 fn tail_duration(fluid:bool,smoothing:u32)->u32{smoothing*if fluid{1}else{3}}
 
+// Model preview follows slider values and selected profile. Drawing is only
+// performed during existing paint events, never by a recurring timer.
+unsafe fn draw_preview(h:HDC,v:&View,p:Palette,f:&Fonts){
+    let d=v.dpi.get();
+    let a=|x,y,w,z|Area(x,y,w,z).rect(d);
+    let model=crate::curve_preview::build(v.fluid.get(),v.speed.get(),v.smoothing.get(),12);
+    label(h,a(24,349,384,18),&format!("One-notch model: {} units; last output {} ms",model.total,model.last_ms),f.small,p.muted,DT_LEFT);
+    let graph=a(24,372,384,42);
+    fill(h,graph,p.surface);
+    let width=(graph.right-graph.left-2).max(1);
+    let height=(graph.bottom-graph.top-2).max(1);
+    let duration=tail_duration(v.fluid.get(),v.smoothing.get()).max(12);
+    // Stair-step cumulative nominal output on a fixed time scale for this
+    // profile. DC_PEN is stock; restore the previous pen and color.
+    let old=SelectObject(h,GetStockObject(DC_PEN));
+    let old_color=SetDCPenColor(h,if p.hc{p.text}else{p.accent});
+    let left=graph.left+1;let bottom=graph.bottom-1;
+    MoveToEx(h,left,bottom,null_mut());
+    let mut y=bottom;
+    for (i,total) in model.samples[..model.frames].iter().enumerate(){
+        let t=((i as u32+1)*12).min(duration);
+        let x=left+(i64::from(width)*i64::from(t)/i64::from(duration)) as i32;
+        let next=bottom-height*(*total)/model.total.max(1);
+        LineTo(h,x,y);LineTo(h,x,next);y=next;
+    }
+    LineTo(h,left+width,y);
+    SetDCPenColor(h,old_color);SelectObject(h,old);
+}
+
 unsafe fn scene(hwnd:HWND,h:HDC,v:&View){
     let d=v.dpi.get();let p=v.palette.get();let f=v.fonts();
     let a=|x,y,w,z|Area(x,y,w,z).rect(d);
@@ -274,8 +304,9 @@ unsafe fn scene(hwnd:HWND,h:HDC,v:&View){
     label(h,SPEED_VALUE.rect(d),&format!("{}%",v.speed.get()),f.strong,if p.hc{p.text}else{p.accent},DT_RIGHT);
     label(h,SMOOTH_VALUE.rect(d),&format!("{} ms",v.smoothing.get()),f.strong,if p.hc{p.text}else{p.accent},DT_RIGHT);
     label(h,TAIL.rect(d),&format!("{} tail: up to {} ms",if v.fluid.get(){"Fluid"}else{"Classic"},tail_duration(v.fluid.get(),v.smoothing.get())),f.small,p.muted,DT_LEFT);
-    fill(h,a(24,348,384,1),p.border);fill(h,a(24,442,384,1),p.border);
-    label(h,a(24,449,302,28),"Close window to keep running in tray.",f.small,p.muted,DT_LEFT);
+    draw_preview(h,v,p,&f);
+    fill(h,a(24,422,384,1),p.border);fill(h,a(24,516,384,1),p.border);
+    label(h,a(24,523,302,28),"Close window to keep running in tray.",f.small,p.muted,DT_LEFT);
 }
 unsafe fn paint(hwnd:HWND,v:&View){
     let mut ps=PAINTSTRUCT::default();let h=BeginPaint(hwnd,&mut ps);
@@ -425,6 +456,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
                         if crate::queue_event(v.owner,Event::Value(id,value)){
                             field.set(value);invalidate(hwnd,v,if id==SLIDER_SPEED{SPEED_VALUE}else{SMOOTH_VALUE});
                             if id==SLIDER_SMOOTH{invalidate(hwnd,v,TAIL);}
+                            invalidate(hwnd,v,PREVIEW);
                         }else{SendMessageW(control,TBM_SETPOS,1,field.get() as isize);}
                     }
                     InvalidateRect(control,null(),0);
@@ -533,6 +565,8 @@ mod tests{
             for(i,(_,a))in LAYOUT.iter().enumerate(){let r=a.rect(d);
                 assert!(r.left>=0&&r.top>=0&&r.right<=px(WIDTH,d)&&r.bottom<=px(HEIGHT,d));
                 assert!(r.right>r.left&&r.bottom>r.top);
+                let preview=PREVIEW.rect(d);
+                assert!(r.right<=preview.left||r.left>=preview.right||r.bottom<=preview.top||r.top>=preview.bottom);
                 for(_,other)in &LAYOUT[..i]{let s=other.rect(d);
                     assert!(r.right<=s.left||r.left>=s.right||r.bottom<=s.top||r.top>=s.bottom);}
             }
@@ -540,7 +574,7 @@ mod tests{
     }
     #[test]fn small_work_area_fits(){
         assert_eq!(fitted_dpi(144,1000,1000),144);
-        assert_eq!(fitted_dpi(192,1024,972),192);
+        assert_eq!(fitted_dpi(192,1024,1120),192);
         let d=fitted_dpi(192,800,720);assert!(px(WIDTH,d)<=800&&px(HEIGHT,d)<=720&&d<192);
         assert_eq!(fitted_dpi(192,1,1),72);
     }

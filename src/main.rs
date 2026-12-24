@@ -4,6 +4,7 @@ mod app_events;
 mod autostart;
 mod preferences;
 mod smoothing;
+mod curve_preview;
 mod scroll_context;
 mod scroll_budget;
 mod scroll_timing;

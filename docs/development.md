@@ -114,3 +114,7 @@ tests. See [Windows testing](windows-client-acceptance.md).
 
 The detailed development rationale and prior measurements are preserved in
 the [earlier validation notes](https://github.com/zerohertzmorii/clean-scroll/blob/cbab8b2bc0a09cdf50a738f3cf0b702b7f04489b/docs/v0.27-validation.md).
+
+## Hardware-independent model checks
+
+`rustc --edition=2021 --test scripts/model-tests.rs -o model-tests` compiles the actual pure production modules without Win32 or Cargo dependencies. `scripts/model-cadence.rs` compares 200 fixed-interval, single-notch scenarios, with model receipt timing only. No synthetic hook events, physical hardware, OS wakeups or display-latency claim. The settings preview uses the same interpolation; drawing occurs only during paint, with no additional recurring timer. Default cadence stays at 12 ms pending actual scheduler evidence. The read-only GitHub Actions model workflow also runs on pull requests.

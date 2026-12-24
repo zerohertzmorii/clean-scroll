@@ -20,18 +20,18 @@ Server 2022 and 2025) applies to the base only, not subsequent commits.
 | CS-08 | Installer/autostart | BLOCKED: previous installer smoke evidence exists; normal-user UAC and real sign-in require a client. |
 | CS-09 | Compatibility boundaries | DOCUMENTED: ARM64 emulation is permitted by installer but unqualified; x86 unsupported; client matrix remains open. |
 | CS-10 | Comparative resource benchmarks | PREPARED: existing resource collector and new receiver; comparable physical runs not executed. |
-| CS-11 | Frame scheduling | DEFERRED pending measured first-delivery/jitter; existing 8/12/17 ms model comparison retained. |
+| CS-11 | Frame scheduling | IMPLEMENTED/UNVERIFIED: 200-scenario nominal cadence comparison; default 12 ms unchanged without OS timing evidence. |
 | CS-12 | Hook hot path | BLOCKED: ETW traces of active physical input required; no speculative hot-path rewrite. |
-| CS-13 | Classic and Fluid | PARTIAL: deterministic curve harness retained; perception and real delivery untested. |
+| CS-13 | Classic and Fluid | IMPLEMENTED/UNVERIFIED: cumulative one-notch preview and shared model checks; no subjective display claim. |
 | CS-14 | Idle optimization | BLOCKED: no comparable client wakeup/CPU measurements; no timer tuning without evidence. |
-| CS-15 | Regression tests | IMPLEMENTED/UNVERIFIED: seeded mixed-axis, speed, smoothing and interval distance regression added. |
+| CS-15 | Regression tests | IMPLEMENTED/UNVERIFIED: headless production-module harness plus seeded coverage. |
 | CS-16 | Long-term stability | BLOCKED: multi-hour client and equivalent lifecycle measurements not executed. |
 | CS-17 | Per-app exclusions | OPEN: real compatibility matrix needed to establish exclusion requirements; no feature implemented. |
 | CS-18 | Per-app profiles | DEFERRED: dependent on CS-17 and demonstrated demand. |
-| CS-19 | Scroll preview | OPEN: no interactive preview implemented. |
+| CS-19 | Scroll preview | IMPLEMENTED/UNVERIFIED: event-driven curve updates in settings, production interpolation, no timer or input injection. |
 | CS-20 | Faster operation | PARTIAL: tray recovery improved; second-launch activation and keyboard tray protocol not implemented. |
 | CS-21 | Local diagnostics | PARTIAL: local foreground receiver and session-registration status; no general diagnostic export. |
-| CS-22 | CI quality | PARTIAL: receiver compilation added to existing Windows workflow; Clippy, format, dependency and PR gates remain open. |
+| CS-22 | CI quality | PARTIAL: headless PR/push checks, pinned compiler, no Windows or input dependencies. Windows lint and reproducibility remain. |
 | CS-23 | Build reproducibility | PARTIAL: existing pinned Rust and artifact identity retained; linker/installer reproducibility not established. |
 | CS-24 | Update/migration | OPEN: upgrade/migration mechanism not implemented; existing ownership checks retained. |
 | CS-25 | Distribution trust | OPEN: existing unsigned checksum distribution retained; no paid signing or trust claim. |
