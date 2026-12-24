@@ -81,6 +81,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +$toolchain fmt --all -- --check *> validation-artifacts/rustfmt-report.txt
           if ($LASTEXITCODE -ne 0) { Write-Warning 'Formatting debt: advisory report saved.' }
+          # GitHub's pwsh wrapper propagates LASTEXITCODE on script completion.
+          exit 0
 
       - name: Compile foreground wheel receiver
         if: matrix.revision == 'candidate'

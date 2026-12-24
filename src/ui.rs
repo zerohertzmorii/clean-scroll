@@ -156,8 +156,8 @@ unsafe fn create_control(hwnd:HWND,view:&View,id:u32,a:Area)->bool{
         QUIT=>("BUTTON","Exit",BS_OWNERDRAW as u32),
         LABEL_SPEED=>("STATIC","Speed",SS_CENTERIMAGE|SS_NOPREFIX),
         LABEL_SMOOTH=>("STATIC","Smoothing",SS_CENTERIMAGE|SS_NOPREFIX),
-        SLIDER_SPEED=>("msctls_trackbar32","",TBS_NOTICKS as u32),
-        SLIDER_SMOOTH=>("msctls_trackbar32","",TBS_NOTICKS as u32),
+        SLIDER_SPEED=>("msctls_trackbar32","",TBS_NOTICKS),
+        SLIDER_SMOOTH=>("msctls_trackbar32","",TBS_NOTICKS),
         _=>return false,
     };
     let r=a.rect(view.dpi.get());
@@ -226,8 +226,9 @@ unsafe fn relayout(hwnd:HWND,view:&View,suggested:Option<RECT>,actual:u32,force:
     let (x,y)=if view.moving.get(){(origin.left,origin.top)}else{work.map_or((origin.left,origin.top),|r|(
         origin.left.clamp(r.left,(r.right-w).max(r.left)),
         origin.top.clamp(r.top,(r.bottom-h).max(r.top))))};
-    if x!=old.left||y!=old.top||w!=old.right-old.left||h!=old.bottom-old.top{
-        if SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE)==0{view.layout_key.set(None);}
+    if (x!=old.left||y!=old.top||w!=old.right-old.left||h!=old.bottom-old.top)
+        && SetWindowPos(hwnd,null_mut(),x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE)==0{
+        view.layout_key.set(None);
     }
     for (id,a) in LAYOUT{
         let child=GetDlgItem(hwnd,id as i32);

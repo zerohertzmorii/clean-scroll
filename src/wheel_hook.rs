@@ -631,15 +631,9 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
             || impulses.first().is_some_and(|event| cutoff.saturating_duration_since(event.at) > MAX_LATENESS);
         if let Some(current) = token {
             if batch.has_delta() || motion.has_work() {
-                let live=if stale {None} else {validated_options(current)};
-                if live.is_none() || !ACTIVE.load(Ordering::Acquire) {
-                    PENDING.invalidate_token(current);
-                    PENDING.cancel_raw(batch);
-                    settlement.cancelled = settlement.cancelled + batch.scaled
-                        + cancel_motion(&mut motion, fluid);
-                    token = None;
-                } else {
-                    let (v, h) = motion.frame(&impulses, cutoff, live.expect("validated options"));
+                let live=if stale || !ACTIVE.load(Ordering::Acquire) {None} else {validated_options(current)};
+                if let Some(live) = live {
+                    let (v, h) = motion.frame(&impulses, cutoff, live);
                     let output = Distance::output(v, h);
                     if !ACTIVE.load(Ordering::Acquire)
                         || LIFECYCLE.paused()
@@ -666,6 +660,12 @@ fn animate(wake_event: Arc<WakeEvent>, fluid: bool) {
                             }
                         }
                     }
+                } else {
+                    PENDING.invalidate_token(current);
+                    PENDING.cancel_raw(batch);
+                    settlement.cancelled = settlement.cancelled + batch.scaled
+                        + cancel_motion(&mut motion, fluid);
+                    token = None;
                 }
             }
         }
